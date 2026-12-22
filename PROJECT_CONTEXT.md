@@ -60,24 +60,46 @@ Current phase: **7.3, Component 2.2.3**.
 | C2.2.1 credential store | Done | Recorded in its reports | Accepted, per reports |
 | C2.2.2 configuration order | Done | Recorded in its reports | Accepted, per reports |
 | C2.2.3-A test isolation, with A.1 and A.2 | Done | A.2 run `fd47988184c5`: 872 of 872 tests, 60 of 60 checks | No separate operator acceptance is recorded here |
-| **C2.2.3-B authentication service** | **Done, not integrated into any call site** | **DEFERRED / NOT RUN** | **Not accepted. Waiting for operator review.** |
+| **C2.2.3-B authentication service** | **Done and corrected, not integrated into any call site** | **REV5 run `24bee34099df`: 82 of 82 checks, 194 of 194 focused tests, 1066 of 1066 full suite** | **Accepted by the operator as a standalone module, with limitations** |
 | C2.2.3-C and later | Not started | None | Not authorized |
 
 ### C2.2.3-B test results
 
-Linux workspace only: 149 of 149 new tests passed, and 1018 of 1021 in the full suite. The 3 failures are Linux-only and were there before this component. None of this is Windows evidence. The tests ran in a copy of the full project, not in this repository.
+**Windows, corrected version (current):** passed on 2026-12-22 with runner REV5, run ID `24bee34099df`.
+
+| Check | Result |
+|---|---|
+| Runner checks | 82 of 82 passed |
+| Focused C2.2.3-B tests | 194 of 194 passed |
+| Full test suite | 1066 of 1066 passed |
+
+This was an offline run in the full local project, not in this repository. No live Telegram login or logout was performed. The corrected implementation and tests are published in commit [`931c0949c80c3f783eac1475654ffb47e9cc08e7`](https://github.com/Krnkreddy/udemy-telegram-extractor-automated/commit/931c0949c80c3f783eac1475654ffb47e9cc08e7).
+
+**Linux workspace, original version (earlier):** 149 of 149 new tests passed, and 1018 of 1021 in the full suite. The 3 failures are Linux-only and were there before this component. None of this is Windows evidence. The tests ran in a copy of the full project, not in this repository.
+
+### C2.2.3-B acceptance and open findings
+
+The operator accepted C2.2.3-B on 2026-12-22 as a standalone authentication module, with limitations. This is not acceptance of application integration and not production validation.
+
+These audit findings remain open:
+
+| Finding | Subject |
+|---|---|
+| F-4 | There is no local reset for a revoked session |
+| F-5 | If a session file is a link, only the link is removed |
+| F-6 | The reason for a credential failure is lost |
 
 ## Decisions
 
 - **Recorded decisions:** DEC-01 to DEC-26 are listed in section 3.1 of the [Component 2 readiness audit](archive/legacy-project-backup/local-project/LINK_MANAGER_PHASE7_3_COMPONENT2_READINESS_AUDIT_REPORT.md).
 - **Set by the operator on 2026-12-22:** this repository is the primary source of truth, completed authorized work is published here, and the old repository stays unchanged.
 - **Superseded:** DEC-23 said that GitHub publication was not authorized. The operator has since authorized it under the workflow in this repository.
-- **Waiting for review:** the C2.2.3-B design choices in section 5 of its report, for example sending the logout request directly.
+- **Accepted by the operator on 2026-12-22:** C2.2.3-B as a standalone authentication module, with limitations. Its design choices are described in its two reports.
 
 ## Pending verification
 
-1. Windows verification of C2.2.3-B. A runner is prepared but is not published here.
-2. Operator review of C2.2.3-B.
+1. Live Telegram login and logout with C2.2.3-B. Not performed and not authorized.
+2. C2.2.3-B inside the application. The service is not integrated into any application caller, and integration is not authorized.
 
 ## Security boundaries
 
@@ -109,28 +131,31 @@ py -3.12 -m pytest -q
 py -3.12 scripts/maintenance/scan_secrets.py
 ```
 
-Windows runs of C2.2.3-B are deferred until the operator asks for them.
+The Windows verification of C2.2.3-B is complete (run `24bee34099df`). Another run of its verification runner needs new approval from the operator.
 
 ## Known limitations
 
 - The authentication service is not used by the application yet and has no sign-in flow.
-- It has not been tested with real Telegram, a real session or Windows file locking.
+- It has not been tested with real Telegram or a real session. Its Windows verification was offline.
+- C2.2.3-B findings F-4, F-5 and F-6 are open. See [Status](#c223-b-acceptance-and-open-findings).
 - The archive leaves out some files and sanitizes others. See its [README](archive/legacy-project-backup/README.md).
 - Package versions are not pinned in the older project.
 
 ## Next authorized task
 
-None. The operator reviews C2.2.3-B and this publication first. Windows verification, integration, C2.2.3-C and moving the source to the root each need separate authorization.
+None. Live Telegram validation, work on F-4 to F-6, integration, C2.2.3-C and moving the source to the root each need separate authorization.
 
 ## Publication log
 
 | Date | Work | Branch | Commit | Tests | Report |
 |---|---|---|---|---|---|
 | 2026-12-22 | C2.2.3-B and legacy archive | `publication/phase7-3-c2-2-3-b-and-legacy-archive` | Given in the publication report | 149 of 149 new, 1018 of 1021 full (Linux) | [Publication report](GITHUB_C2_2_3_B_PUBLICATION_AND_LEGACY_ARCHIVE_REPORT.md) |
+| 2026-12-22 | C2.2.3-B corrected implementation, tests and reports | `publication/phase7-3-c2-2-3-b-and-legacy-archive` | [`931c094`](https://github.com/Krnkreddy/udemy-telegram-extractor-automated/commit/931c0949c80c3f783eac1475654ffb47e9cc08e7) | 194 of 194 focused, 1066 of 1066 full (Windows) | [Correction report](PHASE7_3_C2_2_3_B_CORRECTION_IMPLEMENTATION_REPORT.md) |
 
 ## Detailed reports
 
 - [C2.2.3-B implementation report](PHASE7_3_C2_2_3_B_AUTHENTICATION_SERVICE_FOUNDATION_IMPLEMENTATION_REPORT.md)
+- [C2.2.3-B correction report](PHASE7_3_C2_2_3_B_CORRECTION_IMPLEMENTATION_REPORT.md)
 - [C2.2.3 readiness audit](archive/legacy-project-backup/local-project/LINK_MANAGER_PHASE7_3_COMPONENT2_2_3_READINESS_AUDIT_REPORT.md)
 - [C2.2.3-A Windows validation](archive/legacy-project-backup/local-project/PHASE7_3_C2_2_3_A_FINAL_WINDOWS_VALIDATION_AND_ACCEPTANCE_REPORT.md)
 - [C2.2.3-A.1 audit](archive/legacy-project-backup/project-workspace/PHASE7_3_C2_2_3_A1_INDEPENDENT_AUDIT_AND_ACCEPTANCE_REPORT.md)
