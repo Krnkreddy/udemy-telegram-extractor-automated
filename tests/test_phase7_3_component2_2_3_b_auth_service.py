@@ -12,6 +12,7 @@ are fakes, and an autouse fixture makes any real Telegram connection fail.
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import logging
 import os
@@ -66,6 +67,24 @@ def forbid_real_telegram(monkeypatch):
         raise AssertionError("a test tried to open a real Telegram connection")
 
     monkeypatch.setattr("telethon.network.connection.connection.Connection.connect", refuse)
+
+
+@pytest.fixture(autouse=True)
+def no_retained_clients_left():
+    """
+    Close clients that a test left unclosed on purpose, and free their locks.
+
+    Windows cannot delete a temporary folder that contains an open lock file.
+    """
+    assert not auth._UNCLOSED and not auth._FLOOD_SLEEP_SUSPENDED
+    yield
+    for owned in list(auth._UNCLOSED):
+        session = getattr(owned.client, "session", None)
+        if isinstance(session, SQLiteSession):
+            session.close()
+        owned.lock.release()
+        auth._UNCLOSED.discard(owned)
+    assert not auth._UNCLOSED and not auth._FLOOD_SLEEP_SUSPENDED
 
 
 def _make_session(stem, version=8, *, key=_SYNTHETIC_KEY, rows=1, dc=2, port=443):
@@ -134,13 +153,20 @@ def lock_path(tmp_path):
 
 
 class _FakeClient:
-    """Telethon stand-in: records calls, holds no file, and talks to nobody."""
+    """
+    Telethon stand-in: records calls, holds no file, and talks to nobody.
 
-    def __init__(self, *, connect_error=None, rpc=None, disconnect_error=None, stuck=False):
+    ``disconnects`` scripts the first disconnect attempts: an exception to raise, or
+    "gate" to wait until the test sets ``gate``.
+    """
+
+    def __init__(self, *, connect_error=None, rpc=None, disconnect_error=None, stuck=False, disconnects=()):
         self.connect_error = connect_error
         self.rpc = rpc or {}
         self.disconnect_error = disconnect_error
         self.stuck = stuck
+        self.disconnects = list(disconnects)
+        self.gate = asyncio.Event()
         self.flood_sleep_threshold = 60
         self.requests = []
         self.thresholds = []
@@ -161,6 +187,11 @@ class _FakeClient:
 
     async def disconnect(self):
         self.disconnect_calls += 1
+        scripted = self.disconnects.pop(0) if self.disconnects else None
+        if scripted == "gate":
+            await self.gate.wait()
+        elif scripted is not None:
+            raise scripted
         if self.disconnect_error == "hang":
             await asyncio.sleep(3600)
         if self.disconnect_error is not None:
@@ -219,6 +250,30 @@ async def _until(condition, task):
     """Wait for ``condition``, but not beyond the end of ``task``."""
     while not condition() and not task.done():
         await asyncio.sleep(0.01)
+
+
+def _assert_lock_kept(lock_path):
+    """Neither the service, nor the scraper, nor the Link Manager sees a free lock."""
+    assert check_external_scraper_lock(lock_path) is True
+    assert SessionOperationLock(lock_path).try_acquire() is False
+    assert file_lock.acquire_lock(lock_path) is False
+
+
+async def _cancel_repeatedly(task, times=5):
+    """Cancel ``task`` again and again while it is still running."""
+    for _ in range(times):
+        task.cancel()
+        await asyncio.sleep(0.01)
+
+
+async def _finish_late_disconnect(gate):
+    """Let a retained client finish its disconnect, and wait until that is noticed."""
+    gate.set()
+    for _ in range(1000):
+        if not auth._UNCLOSED:
+            return
+        await asyncio.sleep(0.01)
+    pytest.fail("the late disconnect was not noticed")
 
 
 def _assert_secret_free(*texts):
@@ -764,7 +819,7 @@ class TestAuthenticatedClient:
         _assert_lock_free(lock_path)
 
     @pytest.mark.parametrize("problem", [RuntimeError("SYNTHKEY"), "hang"])
-    async def test_failed_disconnect_is_reported_and_still_unlocks(
+    async def test_failed_disconnect_is_reported_and_keeps_the_lock(
         self, stem, lock_path, make_service, caplog, problem
     ):
         _make_session(stem)
@@ -773,10 +828,12 @@ class TestAuthenticatedClient:
             async with make_service(client, disconnect_timeout_seconds=0.05).authenticated_client() as lease:
                 pass
         assert lease.client_disconnected is False
-        assert client.disconnect_calls == 1
+        # An attempt that ended is repeated once, one that hangs never is.
+        assert client.disconnect_calls == (1 if problem == "hang" else 2)
         assert "did not disconnect cleanly" in caplog.text
+        assert "session lock is kept" in caplog.text
         _assert_secret_free(caplog.text)
-        _assert_lock_free(lock_path)
+        _assert_lock_kept(lock_path)
 
     async def test_no_client_is_created_without_a_usable_session(self, stem, lock_path, make_service):
         service = make_service(_FakeClient())
@@ -1117,7 +1174,7 @@ class TestLogout:
         assert (result.server_logged_out, result.client_disconnected) == (True, False)
         assert session.name in result.remaining_files
         assert _snapshot(session.parent) == before
-        _assert_lock_free(lock_path)
+        _assert_lock_kept(lock_path)
 
     async def test_cancellation_preserves_every_file(self, session, make_service, lock_path):
         before = _snapshot(session.parent)
@@ -1191,6 +1248,649 @@ class TestLogout:
         assert service.created == []
 
 
+# ── corrections F-1, F-2, F-3 ─────────────────────────────────────────────
+
+_DEAD_SESSION = errors.AuthKeyUnregisteredError(request=None)
+
+
+class TestDeferredLogoutCleanup:
+    """F-1: a logout that Telegram confirmed is finished later, never repeated."""
+
+    pytestmark = pytest.mark.anyio
+
+    @pytest.fixture
+    def session(self, stem):
+        path = _make_session(stem)
+        Path(f"{path}-shm").write_bytes(b"synthetic")
+        return path
+
+    @staticmethod
+    def _assert_finished(result, session):
+        assert result.ok and result.status is LogoutStatus.LOGGED_OUT
+        assert result.confirmed_by_earlier_call is True
+        assert (result.server_logged_out, result.client_disconnected, result.local_files_removed) == (True, True, True)
+        assert list(session.parent.iterdir()) == []
+
+    @staticmethod
+    async def _logout_with_hanging_disconnect(service, client):
+        result = await service.logout(confirmed=True)
+        assert result.status is LogoutStatus.LOGGED_OUT_DISCONNECT_FAILED
+        assert result.confirmed_by_earlier_call is False
+        assert client.requests == [LogOutRequest]
+
+    async def test_second_disconnect_attempt_completes_the_logout(self, session, make_service, lock_path):
+        client = _FakeClient(disconnects=[OSError("SYNTHKEY")])
+        result = await make_service(client).logout(confirmed=True)
+        assert result.status is LogoutStatus.LOGGED_OUT and result.confirmed_by_earlier_call is False
+        assert client.disconnect_calls == 2 and client.requests == [LogOutRequest]
+        assert list(session.parent.iterdir()) == []
+        _assert_lock_free(lock_path)
+
+    async def test_repeated_logout_finishes_without_asking_telegram_again(self, session, make_service, lock_path):
+        client = _FakeClient(disconnects=[OSError(), OSError()])
+        service = make_service(client)
+        await self._logout_with_hanging_disconnect(service, client)
+        assert session.exists()
+        _assert_lock_kept(lock_path)
+
+        with patch.object(service, "_credential_resolver", side_effect=AssertionError("not needed")):
+            self._assert_finished(await service.logout(confirmed=True), session)
+        assert client.requests == [LogOutRequest] and len(service.created) == 1
+        _assert_lock_free(lock_path)
+        assert (await service.logout(confirmed=True)).status is LogoutStatus.NO_LOCAL_SESSION
+
+    async def test_repeated_logout_still_needs_confirmation(self, session, make_service):
+        client = _FakeClient(disconnects=[OSError(), OSError()])
+        service = make_service(client)
+        await self._logout_with_hanging_disconnect(service, client)
+        assert (await service.logout()).status is LogoutStatus.NOT_CONFIRMED
+        assert session.exists() and client.disconnect_calls == 2
+
+    async def test_repeated_logout_while_the_disconnect_still_hangs(self, session, make_service, lock_path):
+        client = _FakeClient(disconnects=["gate"])
+        service = make_service(client, disconnect_timeout_seconds=0.05)
+        await self._logout_with_hanging_disconnect(service, client)
+
+        again = await service.logout(confirmed=True)
+        assert again.status is LogoutStatus.LOGGED_OUT_DISCONNECT_FAILED and not again.ok
+        assert (again.server_logged_out, again.client_disconnected) == (True, False)
+        assert again.confirmed_by_earlier_call is True
+        assert again.failure.status is AuthStatus.LOCK_BUSY and again.failure.client_disconnected is False
+        assert client.requests == [LogOutRequest] and client.disconnect_calls == 1
+        assert session.exists()
+        _assert_lock_kept(lock_path)
+
+    async def test_last_writes_of_the_closing_client_do_not_block_the_cleanup(
+        self, session, make_service, lock_path
+    ):
+        client = _FakeClient(disconnects=["gate"])
+        service = make_service(client, disconnect_timeout_seconds=0.05)
+        await self._logout_with_hanging_disconnect(service, client)
+
+        # Telethon saves its update state at the end of a disconnect.
+        _edit(session, "insert into update_state values (0, 1, 1, 1, 1)")
+        await _finish_late_disconnect(client.gate)
+        _assert_lock_free(lock_path)
+        assert session.exists()  # nothing is deleted in the background
+
+        self._assert_finished(await service.logout(confirmed=True), session)
+        assert client.requests == [LogOutRequest]
+
+    @pytest.mark.parametrize("replaced", ["before the client closed", "after the client closed"])
+    async def test_newer_session_is_never_taken_for_the_logged_out_one(
+        self, session, stem, make_service, tmp_path, replaced
+    ):
+        client = _FakeClient(disconnects=["gate"])
+        service = make_service(client, disconnect_timeout_seconds=0.05)
+        await self._logout_with_hanging_disconnect(service, client)
+
+        newer = _make_session(tmp_path / "elsewhere" / "newer")
+        if replaced.startswith("before"):
+            os.replace(newer, session)
+        await _finish_late_disconnect(client.gate)
+        if replaced.startswith("after"):
+            os.replace(newer, session)
+
+        client.rpc = {LogOutRequest: _DEAD_SESSION}
+        result = await service.logout(confirmed=True)
+        assert result.status is LogoutStatus.FAILED and result.confirmed_by_earlier_call is False
+        assert client.requests == [LogOutRequest] * 2  # treated as a new logout
+        assert inspect_session(stem).state is SessionState.LOCAL_VALID
+
+    async def test_repeated_logout_waits_for_a_running_scraper(self, session, make_service, lock_path):
+        client = _FakeClient(disconnects=["gate"])
+        service = make_service(client, disconnect_timeout_seconds=0.05)
+        await self._logout_with_hanging_disconnect(service, client)
+        await _finish_late_disconnect(client.gate)
+
+        assert file_lock.acquire_lock(lock_path)
+        try:
+            blocked = await service.logout(confirmed=True)
+        finally:
+            file_lock.release_lock(lock_path)
+        assert blocked.status is LogoutStatus.LOGGED_OUT_CLEANUP_INCOMPLETE
+        assert (blocked.server_logged_out, blocked.client_disconnected) == (True, True)
+        assert blocked.confirmed_by_earlier_call is True
+        assert blocked.failure.status is AuthStatus.LOCK_BUSY and session.exists()
+
+        self._assert_finished(await service.logout(confirmed=True), session)
+        assert client.requests == [LogOutRequest]
+
+    async def test_cancelled_after_confirmation_removes_the_files_once_closed(
+        self, session, make_service, lock_path
+    ):
+        client = _FakeClient(disconnects=["gate"])
+        service = make_service(client)
+        task = asyncio.create_task(service.logout(confirmed=True))
+        await _until(lambda: client.disconnect_calls, task)
+        await _cancel_repeatedly(task)
+        assert not task.done() and session.exists()  # not before the client is closed
+        _assert_lock_kept(lock_path)
+
+        client.gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert list(session.parent.iterdir()) == []
+        _assert_lock_free(lock_path)
+        assert (await service.logout(confirmed=True)).status is LogoutStatus.NO_LOCAL_SESSION
+        assert client.requests == [LogOutRequest]
+
+    async def test_late_close_after_cancellation_defers_the_removal_to_the_next_call(
+        self, session, make_service, lock_path
+    ):
+        """Option A: no deletion in the background, only in an explicit logout call."""
+        client = _FakeClient(disconnects=["gate"])
+        service = make_service(client, disconnect_timeout_seconds=0.05)
+        before = _snapshot(session.parent)
+        task = asyncio.create_task(service.logout(confirmed=True))
+        await _until(lambda: client.disconnect_calls, task)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert _snapshot(session.parent) == before
+        _assert_lock_kept(lock_path)
+
+        await _finish_late_disconnect(client.gate)
+        _assert_lock_free(lock_path)
+        assert _snapshot(session.parent) == before
+
+        self._assert_finished(await service.logout(confirmed=True), session)
+        assert client.requests == [LogOutRequest]
+
+    async def test_cancelled_before_the_answer_remembers_nothing(self, session, make_service, lock_path):
+        client = _FakeClient(rpc={LogOutRequest: "hang"})
+        service = make_service(client)
+        before = _snapshot(session.parent)
+        task = asyncio.create_task(service.logout(confirmed=True))
+        await _until(lambda: client.requests, task)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert _snapshot(session.parent) == before
+        _assert_lock_free(lock_path)
+
+        client.rpc = {}
+        result = await service.logout(confirmed=True)
+        assert result.status is LogoutStatus.LOGGED_OUT and result.confirmed_by_earlier_call is False
+        assert client.requests == [LogOutRequest] * 2
+
+    @pytest.mark.parametrize("closes_in_time", [True, False])
+    async def test_unconfirmed_logout_never_leads_to_a_removal(
+        self, session, make_service, lock_path, closes_in_time
+    ):
+        """Neither a cancellation nor a late disconnect turns a failure into a logout."""
+        client = _FakeClient(rpc={LogOutRequest: ConnectionError()}, disconnects=["gate"])
+        service = make_service(client, disconnect_timeout_seconds=30 if closes_in_time else 0.05)
+        before = _snapshot(session.parent)
+        task = asyncio.create_task(service.logout(confirmed=True))
+        await _until(lambda: client.disconnect_calls, task)
+        task.cancel()
+        await asyncio.sleep(0.01)
+        if closes_in_time:
+            client.gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await _finish_late_disconnect(client.gate)
+        assert _snapshot(session.parent) == before
+        _assert_lock_free(lock_path)
+
+        result = await service.logout(confirmed=True)
+        assert result.status is LogoutStatus.FAILED and result.confirmed_by_earlier_call is False
+        assert client.requests == [LogOutRequest] * 2  # nothing was remembered
+        assert _snapshot(session.parent) == before
+
+    async def test_logged_out_session_is_not_opened_again(self, session, stem, make_service, lock_path):
+        client = _FakeClient(disconnects=[OSError(), OSError()])
+        service = make_service(client)
+        await self._logout_with_hanging_disconnect(service, client)
+        before = _snapshot(session.parent)
+
+        report = await service.check_health()
+        assert (report.status, report.connected, report.authorized) == (AuthStatus.UNAUTHORIZED, None, False)
+        with pytest.raises(TelegramAuthServiceError) as info:
+            async with service.authenticated_client():
+                pytest.fail("no client may be provided")
+        assert info.value.report.status is AuthStatus.UNAUTHORIZED
+        assert len(service.created) == 1 and client.requests == [LogOutRequest]
+        assert _snapshot(session.parent) == before
+        _assert_lock_free(lock_path)
+        self._assert_finished(await service.logout(confirmed=True), session)
+
+        # A new sign-in is a normal session again.
+        _make_session(stem)
+        assert (await service.check_health()).ok
+
+    async def test_new_sign_in_before_the_cleanup_is_checked_normally(self, session, make_service, tmp_path):
+        client = _FakeClient(disconnects=["gate"])
+        service = make_service(client, disconnect_timeout_seconds=0.05)
+        await self._logout_with_hanging_disconnect(service, client)
+        await _finish_late_disconnect(client.gate)
+        os.replace(_make_session(tmp_path / "elsewhere" / "newer"), session)
+        assert (await service.check_health()).ok
+        assert client.requests == [LogOutRequest, GetStateRequest]
+
+    async def test_result_field_is_reported_and_secret_free(self, session, make_service, caplog):
+        client = _FakeClient(disconnects=[OSError("SYNTHKEY"), OSError("SYNTHKEY")])
+        service = make_service(client)
+        with caplog.at_level(logging.DEBUG):
+            results = [await service.logout(confirmed=True) for _ in range(3)]
+        assert [r.confirmed_by_earlier_call for r in results] == [False, True, False]
+        assert [r.to_dict()["confirmed_by_earlier_call"] for r in results] == [False, True, False]
+        assert [r.status.value for r in results] == [
+            "logged_out_disconnect_failed", "logged_out", "no_local_session",
+        ]
+        _assert_secret_free(caplog.text, *(repr(r) + json.dumps(r.to_dict()) for r in results))
+
+
+class TestLockFollowsTheClient:
+    """F-2: the session lock is free only once the client is known to be closed."""
+
+    @pytest.mark.anyio
+    async def test_repeated_cancellation_waits_for_the_disconnect(self, stem, lock_path, make_service):
+        _make_session(stem)
+        client = _FakeClient(disconnects=["gate"])
+        task = asyncio.create_task(make_service(client).check_health())
+        await _until(lambda: client.disconnect_calls, task)
+        for _ in range(5):
+            await _cancel_repeatedly(task, 1)
+            assert not task.done() and client.is_connected()
+            _assert_lock_kept(lock_path)
+        client.gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert client.disconnect_calls == 1 and not client.is_connected()
+        assert not auth._UNCLOSED
+        _assert_lock_free(lock_path)
+
+    @pytest.mark.anyio
+    async def test_cancellation_neither_extends_nor_shortens_the_time_limit(self, stem, lock_path, make_service):
+        _make_session(stem)
+        client = _FakeClient(disconnects=["gate"])
+        task = asyncio.create_task(make_service(client, disconnect_timeout_seconds=0.4).check_health())
+        await _until(lambda: client.disconnect_calls, task)
+        started = asyncio.get_running_loop().time()
+        while not task.done():
+            await _cancel_repeatedly(task, 1)
+            assert asyncio.get_running_loop().time() - started < 10
+        assert asyncio.get_running_loop().time() - started > 0.3
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert client.disconnect_calls == 1
+        _assert_lock_kept(lock_path)
+
+    @pytest.mark.anyio
+    async def test_attempts_share_one_time_limit_and_never_overlap(self, stem, lock_path, make_service):
+        _make_session(stem)
+        running, most = [], []
+
+        class Client(_FakeClient):
+            async def disconnect(self):
+                running.append(self)
+                most.append(len(running))
+                try:
+                    await asyncio.sleep(1.0)
+                    await super().disconnect()
+                finally:
+                    running.pop()
+
+        client = Client(disconnects=[OSError()])
+        started = asyncio.get_running_loop().time()
+        report = await make_service(client, disconnect_timeout_seconds=1.5).check_health()
+        assert 1.4 < asyncio.get_running_loop().time() - started < 2.3  # 1.5, not 1.0 + 1.5
+        assert report.client_disconnected is False
+        assert most == [1, 1]  # two attempts, one at a time
+        _assert_lock_kept(lock_path)
+
+    @pytest.mark.anyio
+    async def test_failed_disconnect_without_cancellation_keeps_the_lock(self, stem, lock_path, make_service):
+        _make_session(stem)
+        client = _FakeClient(disconnects=[OSError(), OSError()])
+        service = make_service(client)
+        report = await service.check_health()
+        assert report.ok and report.client_disconnected is False
+        assert client.disconnect_calls == 2
+        _assert_lock_kept(lock_path)
+        # The next operation closes it first and then runs normally.
+        assert (await service.check_health()).client_disconnected is True
+        assert client.disconnect_calls == 4
+        _assert_lock_free(lock_path)
+
+    @pytest.mark.anyio
+    async def test_operation_is_refused_while_an_old_client_cannot_be_closed(self, stem, lock_path, make_service):
+        _make_session(stem)
+        client = _FakeClient(disconnects=[OSError()] * 4)
+        service = make_service(client)
+        await service.check_health()
+        report = await service.check_health()
+        assert (report.status, report.client_disconnected) == (AuthStatus.LOCK_BUSY, False)
+        assert len(service.created) == 1  # never a second client beside the old one
+        _assert_lock_kept(lock_path)
+
+    @pytest.mark.anyio
+    async def test_late_disconnect_frees_the_lock_by_itself(self, stem, lock_path, make_service):
+        _make_session(stem)
+        client = _FakeClient(disconnects=["gate"])
+        await make_service(client, disconnect_timeout_seconds=0.05).check_health()
+        _assert_lock_kept(lock_path)
+        await _finish_late_disconnect(client.gate)
+        assert not auth._UNCLOSED and client.disconnect_calls == 1
+        _assert_lock_free(lock_path)
+
+    @pytest.mark.anyio
+    async def test_late_disconnect_of_a_refused_recovery_frees_the_lock(self, stem, lock_path, make_service):
+        _make_session(stem)
+        client = _FakeClient(disconnects=[OSError(), OSError(), "gate"])
+        service = make_service(client, disconnect_timeout_seconds=0.05)
+        await service.check_health()
+        assert (await service.check_health()).status is AuthStatus.LOCK_BUSY
+        assert client.disconnect_calls == 3
+        _assert_lock_kept(lock_path)
+        await _finish_late_disconnect(client.gate)
+        assert client.disconnect_calls == 3
+        _assert_lock_free(lock_path)
+
+    @pytest.mark.anyio
+    async def test_lock_survives_the_service_object_and_excludes_another_process(
+        self, stem, lock_path, make_service
+    ):
+        _make_session(stem)
+        client = _FakeClient(disconnects=["gate"])
+        service = make_service(client, disconnect_timeout_seconds=0.05)
+        await service.check_health()
+        del service
+        gc.collect()
+
+        attempt = (
+            "import sys; from pathlib import Path; sys.path[:0] = [sys.argv[1], sys.argv[1] + '/src'];"
+            "from udemy_scraper import file_lock; print(file_lock.acquire_lock(Path(sys.argv[2])));"
+            "file_lock.release_lock(Path(sys.argv[2]))"
+        )
+
+        def scraper_gets_the_lock():
+            done = subprocess.run(
+                [sys.executable, "-c", attempt, str(_REPO_ROOT), str(lock_path)],
+                capture_output=True, text=True, timeout=60,
+            )
+            assert done.returncode == 0, done.stderr
+            return done.stdout.strip()
+
+        assert scraper_gets_the_lock() == "False"
+        await _finish_late_disconnect(client.gate)
+        assert scraper_gets_the_lock() == "True"
+
+    @pytest.mark.anyio
+    async def test_another_service_object_recovers_the_client(self, stem, lock_path, make_service):
+        _make_session(stem)
+        old, new = _FakeClient(disconnects=[OSError(), OSError()]), _FakeClient()
+        await make_service(old).check_health()
+        _assert_lock_kept(lock_path)
+        assert (await make_service(new).check_health()).ok
+        assert old.disconnect_calls == 3 and not old.is_connected()
+        _assert_lock_free(lock_path)
+
+    @pytest.mark.anyio
+    async def test_cancelled_recovery_keeps_or_frees_the_lock_correctly(self, stem, lock_path, make_service):
+        _make_session(stem)
+        client = _FakeClient(disconnects=[OSError(), OSError(), "gate"])
+        service = make_service(client)
+        await service.check_health()
+        task = asyncio.create_task(service.check_health())
+        await _until(lambda: client.disconnect_calls == 3, task)
+        await _cancel_repeatedly(task)
+        assert not task.done()
+        _assert_lock_kept(lock_path)
+        client.gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(service.created) == 1 and not auth._UNCLOSED
+        _assert_lock_free(lock_path)
+
+    @pytest.mark.anyio
+    async def test_other_lock_files_are_not_affected(self, stem, make_service, tmp_path):
+        _make_session(stem)
+        await make_service(_FakeClient(disconnects=[OSError(), OSError()])).check_health()
+        with SessionOperationLock(tmp_path / "other" / ".extractor.lock"):
+            pass
+        other = TelegramAuthService(
+            session_stem=stem,
+            lock_file=tmp_path / "other" / ".extractor.lock",
+            credential_resolver=lambda: (_SYNTHETIC_ID, _SYNTHETIC_HASH),
+            client_factory=lambda *_args: _FakeClient(),
+        )
+        assert (await other.check_health()).ok
+        assert len(auth._UNCLOSED) == 1
+
+    def test_cancelling_every_task_keeps_the_lock(self, stem, lock_path, make_service):
+        """A disconnect that was itself cancelled is no proof of a closed client."""
+        _make_session(stem)
+
+        async def scenario():
+            client = _FakeClient(disconnects=["gate"])
+            service = make_service(client)
+            task = asyncio.create_task(service.check_health())
+            await _until(lambda: client.disconnect_calls, task)
+            for other in asyncio.all_tasks() - {asyncio.current_task()}:
+                other.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert client.is_connected() and client.disconnect_calls == 1
+            _assert_lock_kept(lock_path)
+            assert (await service.check_health()).ok
+            _assert_lock_free(lock_path)
+
+        asyncio.run(scenario())
+
+    def _abandon_client(self, make_service, close_errors=()):
+        """Leave a client unclosed in an event loop that no longer exists."""
+        closed, problems = [], list(close_errors)
+
+        class Session:
+            def close(self):
+                # The lock must still be held while the session file is closed.
+                closed.append(bool(auth._UNCLOSED) and all(o.lock.held for o in auth._UNCLOSED))
+                if problems:
+                    raise problems.pop(0)
+
+        async def leave():
+            client = _FakeClient(disconnects=["gate", "gate"])
+            client.session = Session()
+            service = make_service(client, disconnect_timeout_seconds=0.05)
+            assert (await service.check_health()).client_disconnected is False
+            return client, service
+
+        client, service = asyncio.run(leave())
+        assert closed == []
+        return client, service, closed
+
+    def test_closed_event_loop_frees_the_lock_after_the_session_is_closed(self, stem, lock_path, make_service):
+        _make_session(stem)
+        client, _service, closed = self._abandon_client(make_service)
+        _assert_lock_kept(lock_path)
+
+        async def next_run():
+            return await make_service(_FakeClient()).check_health()
+
+        assert asyncio.run(next_run()).ok
+        assert closed == [True]
+        assert client.disconnect_calls == 1  # its loop is gone, so it is not used again
+        assert not auth._UNCLOSED
+        _assert_lock_free(lock_path)
+
+    def test_closed_event_loop_keeps_the_lock_if_the_session_does_not_close(
+        self, stem, lock_path, make_service, caplog
+    ):
+        _make_session(stem)
+        _client, _service, closed = self._abandon_client(
+            make_service, [sqlite3.OperationalError("SYNTHKEY"), OSError("SYNTHKEY")]
+        )
+
+        async def next_run():
+            service = make_service(_FakeClient())
+            return await service.check_health(), len(service.created)
+
+        with caplog.at_level(logging.DEBUG):
+            for _ in range(2):
+                report, created = asyncio.run(next_run())
+                assert (report.status, report.client_disconnected) == (AuthStatus.LOCK_BUSY, False)
+                assert created == 0
+                _assert_lock_kept(lock_path)
+        _assert_secret_free(caplog.text)
+
+        report, created = asyncio.run(next_run())
+        assert report.ok and created == 1
+        assert closed == [True, True, True]
+        _assert_lock_free(lock_path)
+
+    def test_client_of_another_running_loop_is_left_alone(self, stem, lock_path, make_service):
+        _make_session(stem)
+        client, closed = None, []
+
+        async def leave():
+            nonlocal client
+            client = _FakeClient(disconnects=[OSError(), OSError()])
+            client.session = SimpleNamespace(close=lambda: closed.append(True))
+            await make_service(client).check_health()
+
+        async def next_run():
+            return await make_service(_FakeClient()).check_health()
+
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(leave())
+            assert asyncio.run(next_run()).status is AuthStatus.LOCK_BUSY
+            assert client.disconnect_calls == 2 and closed == []
+            _assert_lock_kept(lock_path)
+        finally:
+            loop.close()
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("closes_in_time", [True, False])
+    async def test_lease_reports_the_disconnect_after_cancellation(
+        self, stem, lock_path, make_service, closes_in_time
+    ):
+        _make_session(stem)
+        client = _FakeClient(disconnects=["gate"])
+        service = make_service(client, disconnect_timeout_seconds=30 if closes_in_time else 0.05)
+        leases = []
+
+        async def work():
+            async with service.authenticated_client() as lease:
+                leases.append(lease)
+
+        task = asyncio.create_task(work())
+        await _until(lambda: client.disconnect_calls, task)
+        task.cancel()
+        await asyncio.sleep(0.01)
+        if closes_in_time:
+            client.gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert leases[0].client_disconnected is closes_in_time
+        (_assert_lock_free if closes_in_time else _assert_lock_kept)(lock_path)
+
+
+class TestRateLimitsOfACallerClient:
+    """F-3: ``check_health(client=...)`` reports rate limits instead of sleeping."""
+
+    pytestmark = pytest.mark.anyio
+
+    @pytest.fixture
+    def telethon_client(self, stem):
+        """A real Telethon client whose transport answers with a rate limit."""
+        _make_session(stem)
+
+        class Sender:
+            def is_connected(self):
+                return True
+
+            def send(self, request, ordered=False):
+                answer = asyncio.get_running_loop().create_future()
+                answer.set_exception(errors.FloodWaitError(request=request, capture=20))
+                return answer
+
+        client = TelegramClient(str(stem), _SYNTHETIC_ID, _SYNTHETIC_HASH)
+        client._sender = Sender()
+        yield client
+        client.session.close()
+
+    async def test_rate_limit_is_reported_by_telethons_own_request_code(self, telethon_client, make_service):
+        assert telethon_client.flood_sleep_threshold == 60
+        service = make_service(rpc_timeout_seconds=5)
+        report = await asyncio.wait_for(service.check_health(client=telethon_client), 4)
+        assert report.status is AuthStatus.RATE_LIMITED and report.connected is True
+        assert report.retry_after_seconds == 20
+        assert telethon_client.flood_sleep_threshold == 60
+
+    async def test_telethon_still_ignores_the_per_request_threshold(self, telethon_client):
+        """Guard: if this fails after an update, the client-wide workaround can be reviewed."""
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(telethon_client(GetStateRequest(), flood_sleep_threshold=0), 0.2)
+
+    @pytest.mark.parametrize(
+        "outcome",
+        [None, ConnectionError("synthetic"), errors.FloodWaitError(request=None, capture=9), "hang", "cancel"],
+        ids=["success", "error", "rate limit", "timeout", "cancellation"],
+    )
+    async def test_the_callers_setting_is_restored(self, make_service, outcome):
+        client = _FakeClient(rpc={GetStateRequest: "hang" if outcome == "cancel" else outcome})
+        client.flood_sleep_threshold = 45
+        await client.connect()
+        service = make_service(rpc_timeout_seconds=30 if outcome == "cancel" else 0.05)
+        task = asyncio.create_task(service.check_health(client=client))
+        if outcome == "cancel":
+            await _until(lambda: client.requests, task)
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled() is (outcome == "cancel")
+        assert client.thresholds == [0] and client.flood_sleep_threshold == 45
+
+    async def test_overlapping_checks_restore_the_setting_once(self, make_service):
+        class Client(_FakeClient):
+            async def __call__(self, request):
+                answer = await super().__call__(request)
+                await asyncio.sleep(0.03 * len(self.requests))  # first in, first out
+                self.thresholds.append(self.flood_sleep_threshold)
+                return answer
+
+        client = Client()
+        await client.connect()
+        service = make_service()
+        reports = await asyncio.gather(*(service.check_health(client=client) for _ in range(3)))
+        assert all(report.ok for report in reports)
+        assert client.thresholds == [0] * 6 and client.flood_sleep_threshold == 60
+
+    async def test_a_setting_changed_by_the_caller_meanwhile_is_kept(self, make_service):
+        class Client(_FakeClient):
+            async def __call__(self, request):
+                self.flood_sleep_threshold = 7
+                return await super().__call__(request)
+
+        client = Client()
+        await client.connect()
+        assert (await make_service().check_health(client=client)).ok
+        assert client.flood_sleep_threshold == 7
+
+
 # ── real Telethon client object, transport replaced ───────────────────────
 
 
@@ -1250,3 +1950,101 @@ class TestWithRealTelethonClient:
         result = await service.logout(confirmed=True)
         assert result.status is LogoutStatus.LOGGED_OUT
         assert not path.exists()
+
+    async def test_session_file_is_closed_before_the_lock_is_free(self, stem, lock_path, service, monkeypatch):
+        """F-2 with Telethon's own shielded disconnect, which outlives a cancellation."""
+        _make_session(stem)
+        clients, events = [], []
+        gate = asyncio.Event()
+        connect, disconnect = TelegramClient.connect, TelegramClient._disconnect
+        save, close = TelegramClient._save_states_and_entities, SQLiteSession.close
+
+        async def tracked_connect(client):
+            clients.append(client)
+            await connect(client)
+
+        async def slow_disconnect(client):
+            await disconnect(client)  # is_connected() is already False from here on
+            events.append("socket")
+            await gate.wait()
+
+        async def tracked_save(client):
+            events.append(("save", check_external_scraper_lock(lock_path)))
+            await save(client)
+
+        def tracked_close(session):
+            close(session)
+            events.append(("close", check_external_scraper_lock(lock_path)))
+
+        monkeypatch.setattr(TelegramClient, "connect", tracked_connect)
+        monkeypatch.setattr(TelegramClient, "_disconnect", slow_disconnect)
+        monkeypatch.setattr(TelegramClient, "_save_states_and_entities", tracked_save)
+        monkeypatch.setattr(SQLiteSession, "close", tracked_close)
+
+        task = asyncio.create_task(service.check_health())
+        await _until(lambda: events, task)
+        await _cancel_repeatedly(task)
+        assert not task.done() and not clients[0].is_connected()
+        _assert_lock_kept(lock_path)
+        gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert events == ["socket", ("save", True), ("close", True)]
+        assert clients[0].session._conn is None
+        _assert_lock_free(lock_path)
+
+    async def test_logout_is_finished_after_a_late_disconnect(self, stem, lock_path, service, monkeypatch):
+        """F-1 with Telethon writing to and closing the real file after the time limit."""
+        path = _make_session(stem)
+        gate = asyncio.Event()
+        disconnect = TelegramClient._disconnect
+
+        async def slow_disconnect(client):
+            await disconnect(client)
+            await gate.wait()
+
+        monkeypatch.setattr(TelegramClient, "_disconnect", slow_disconnect)
+        service._disconnect_timeout = 0.05
+        first = await service.logout(confirmed=True)
+        assert first.status is LogoutStatus.LOGGED_OUT_DISCONNECT_FAILED and path.exists()
+        before = path.read_bytes()
+
+        await _finish_late_disconnect(gate)
+        _assert_lock_free(lock_path)
+        assert path.read_bytes() != before  # Telethon saved its state meanwhile
+
+        second = await service.logout(confirmed=True)
+        assert second.status is LogoutStatus.LOGGED_OUT and second.confirmed_by_earlier_call
+        assert self.sent == [LogOutRequest] and not path.exists()
+        _assert_lock_free(lock_path)
+
+    def test_logout_is_finished_in_a_new_event_loop(self, stem, lock_path, service, monkeypatch):
+        """Decision 2 with a real session file that the abandoned client still has open."""
+        path = _make_session(stem)
+        clients = []
+        connect = TelegramClient.connect
+
+        async def tracked_connect(client):
+            clients.append(client)
+            await connect(client)
+
+        async def hang(_client):
+            await asyncio.sleep(3600)
+
+        monkeypatch.setattr(TelegramClient, "connect", tracked_connect)
+        monkeypatch.setattr(TelegramClient, "_disconnect", hang)
+        service._disconnect_timeout = 0.05
+
+        async def logout():
+            return await service.logout(confirmed=True)
+
+        first = asyncio.run(logout())
+        assert first.status is LogoutStatus.LOGGED_OUT_DISCONNECT_FAILED
+        assert clients[0].session._conn is not None and path.exists()
+        _assert_lock_kept(lock_path)
+
+        second = asyncio.run(logout())
+        assert second.status is LogoutStatus.LOGGED_OUT and second.confirmed_by_earlier_call
+        assert clients[0].session._conn is None and not path.exists()
+        assert self.sent == [LogOutRequest] and len(clients) == 1
+        _assert_lock_free(lock_path)

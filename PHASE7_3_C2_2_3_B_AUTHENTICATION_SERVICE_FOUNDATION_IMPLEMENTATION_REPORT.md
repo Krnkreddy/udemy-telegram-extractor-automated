@@ -2,13 +2,15 @@
 
 Date: 2026-12-22. Project: `D:\Udemy-Coupon-Scraper-from-CourseFolder-Telegram`
 
+Updated 2026-12-22: Windows verification recorded in section 12 and operator acceptance in section 13. Sections 1 to 11 describe the original version of the service and are otherwise kept as written.
+
 | Status | |
 |---|---|
 | Implemented | B1 to B4 and safe logout, in one new module. No existing file was edited. |
 | Locally tested | Linux workspace copy: 149 of 149 new tests pass; full suite 1018 of 1021. The 3 failures are Linux-only and predate this change. |
-| Not tested | Real Telegram, a real session file, real credentials, Windows |
-| Windows verification | **DEFERRED / NOT RUN** |
-| Acceptance | Not claimed. Waiting for your review. |
+| Not tested | Real Telegram, a real session file, real credentials |
+| Windows verification | **PASSED, offline only.** The corrected version passed 82 of 82 checks in run `24bee34099df`. See section 12. |
+| Acceptance | **Accepted by the operator as a standalone module with limitations.** Not application integration or production validation. See section 13. |
 
 ## 1. Preflight
 
@@ -129,7 +131,7 @@ All in the Linux workspace, on Python 3.12.3, pytest 9.2.0 and Telethon 1.45.0. 
 - **Covered:** every item in section 6 of your request, including a scraper lock held by a separate process, the CLI being refused while the service holds the session, and Telethon's real client with its network layer replaced.
 - **Existing tests:** none were changed, skipped or removed.
 
-**Not run:** real Telegram, real sessions and real credentials, because you prohibited them; Windows, because it is deferred. Off Windows, the Windows lock branch ran only against an emulated `msvcrt`.
+**Not run:** real Telegram, real sessions and real credentials, because you prohibited them; Windows, because it was deferred at that time (completed since, see section 12). Off Windows, the Windows lock branch ran only against an emulated `msvcrt`.
 
 ## 7. Protected data
 
@@ -164,7 +166,9 @@ SHA-256, read from your PC before and after the change:
 6. **Code that already holds the scraper lock must pass its own client** to `check_health(client=...)`.
 7. **Outside Windows only:** do not inspect a session that the same process has open, because that can drop SQLite's file locks.
 
-## 10. Windows verification plan (NOT RUN)
+## 10. Windows verification plan (original version)
+
+**Superseded by section 12.** This is the original plan, kept for the record. Runner REV5 subsequently completed the Windows verification, so nothing in this section remains to be done. Its file hashes and test counts apply to the original version only.
 
 A runner is prepared for review: `C2_2_3_B_WINDOWS_VERIFICATION_SAFE_RUNNER.ps1`, SHA-256 `6707FEF18AD93471A01B5695017424CB5FFF24DCA17A234EEC202C76F4F27BCF`. It is the A.2 runner with new file hashes, groups and counts. I exercised it only against a fake project (pass, test failure, credential access, baseline drift, wrong baseline). That is not a Windows result.
 
@@ -175,8 +179,77 @@ A runner is prepared for review: `C2_2_3_B_WINDOWS_VERIFICATION_SAFE_RUNNER.ps1`
 5. Confirm 0 opens of the real `.env`, `credentials.dpapi` and session files.
 6. Confirm that Git, baselines, `.pytest_cache` and session file metadata are unchanged.
 
-Windows is where the real `msvcrt` lock, deletion of closed session files, and drive-letter paths are tested for the first time. If you change any of the 14 files before then, the runner needs new hashes.
+**Original note, now superseded:** Windows is where the real `msvcrt` lock, deletion of closed session files, and drive-letter paths are tested for the first time. If you change any of the 14 files before then, the runner needs new hashes.
 
-## 11. Next step
+## 11. Next step (as originally written)
 
 Review this component. The recommended next bounded task is the Windows verification above, once you approve it. C2.2.3-C has not been started.
+
+**Status since then:** the Windows verification is complete (section 12). C2.2.3-C has still not been started.
+
+## 12. Windows verification of the corrected version (REV5)
+
+**Passed on 2026-12-22: 82 of 82 checks, exit code 0.** This was an offline verification. It is not a live Telegram test. The operator's acceptance is recorded separately in section 13.
+
+### What was verified
+
+The run covered the version with the corrections for audit findings F-1, F-2 and F-3, not the original files listed in section 3:
+
+| File | SHA-256 of the verified version |
+|---|---|
+| `src/udemy_common/telegram_auth_service.py` | `122849638F38FA578AC07BA86BCF1CC22D8003AF7EEABD02A62702666723A6B9` |
+| `tests/test_phase7_3_component2_2_3_b_auth_service.py` | `A219973500D64AF0471D1C9847F70D3C31400CDBDC4462015D36B5C0D3E50139` |
+
+The corrections are described in `PHASE7_3_C2_2_3_B_CORRECTION_IMPLEMENTATION_REPORT.md`. Where they differ from sections 4 and 9, that report applies. For example, the session lock is now kept after a failed disconnect, unlike in section 9, item 2.
+
+### Run
+
+| Item | Value |
+|---|---|
+| Runner | `C2_2_3_B_CORRECTION_WINDOWS_VERIFICATION_SAFE_RUNNER_REV5.ps1` |
+| Runner SHA-256 | `9B64226576870EED47674FEC5131B25627F257C820B332CCB55264A9610C3238` |
+| Run ID | `24bee34099df` |
+| Windows PowerShell | 5.1.26100.10248 |
+| Log SHA-256 | `79B8E75B357C44D2FB2D06E166564DCB9B979E3B122B8151F0CB557C97E2F9D4` |
+
+### Results
+
+| Check | Result |
+|---|---|
+| Runner checks | 82 of 82 passed |
+| Focused C2.2.3-B tests | 194 of 194 passed |
+| Full suite | 1066 of 1066 passed |
+| All other focused groups (A1, A2, B to F) | Passed with the expected counts |
+| Three smoke tests (H1 to H3) | Passed |
+| Secret scan | Passed |
+| Monitored opens of the real `.env`, `credentials.dpapi` and Telegram session files | 0 |
+| Five protected baselines (section 7) | Unchanged |
+| 14 implementation files | Unchanged |
+| Git branch, HEAD, status, refs and index | Unchanged |
+
+### Linux and Windows evidence
+
+| Environment | Version of the service | Focused | Full suite |
+|---|---|---|---|
+| Linux workspace (section 6) | Original | 149 of 149 | 1018 of 1021, 3 Linux-only failures |
+| Windows, run `24bee34099df` | Corrected | 194 of 194 | 1066 of 1066 |
+
+The Linux results in section 6 remain valid for the original version and are not Windows evidence.
+
+### Limitations
+
+1. **No real Telegram login or logout was performed.** The tests replace Telegram's side, so live behaviour is still unverified.
+2. **The GUI smoke test was offline.** It does not show that the full window works.
+3. **The open monitor covered Python processes only.**
+4. **`.env` and session files were compared by size and modified time,** not by content hashes.
+5. **Audit findings F-4, F-5 and F-6 remain open.**
+6. **The service has no application callers yet.**
+
+## 13. Operator acceptance
+
+**Accepted by the operator on 22 December 2026 as a standalone module, with limitations.**
+
+- The basis is the Windows run `24bee34099df` with runner REV5, which was an offline verification.
+- This is **not** application integration. No part of the application calls the service yet.
+- This is **not** production validation. No real Telegram connection, login or logout has been tested.
+- Findings F-4, F-5 and F-6 remain open, and all limitations in this report still apply.
