@@ -1,0 +1,6 @@
+telethon
+python-dotenv
+playwright
+pytest
+PySide6-Essentials
+

@@ -1,0 +1,139 @@
+# Project context
+
+Last updated: 2026-12-22 (IST). Read this file first, then [DEVELOPMENT_WORKFLOW.md](DEVELOPMENT_WORKFLOW.md).
+
+## Purpose
+
+The project collects Udemy coupon links from Telegram channels. The older project adds a desktop Link Manager for opening and tracking them. Phase 7.3 prepares that desktop application for packaging and for signing in to Telegram safely.
+
+## Repositories
+
+| | |
+|---|---|
+| Primary repository | <https://github.com/Krnkreddy/udemy-telegram-extractor-automated> |
+| Old repository, read-only historical source | <https://github.com/Krnkreddy/Udemy-Coupon-Scraper-from-CourseFolder-Telegram> |
+| Local project | `D:\Udemy-Coupon-Scraper-from-CourseFolder-Telegram`, branch `phase-7.2`, HEAD `8c278b448f30fcbc38b5c78bc6ebd1ff3003acdb`, with uncommitted Phase 7.3 work |
+
+Both repositories are public. The local folder is a clone of the **old** repository, so never push from it to publish new work.
+
+### Branches in this repository
+
+| Branch | Use |
+|---|---|
+| `main` | Existing scheduled extractor. Changed only when the operator approves a merge. |
+| `publication/<phase>-<component>` | One branch for each authorized publication, started from `main` |
+
+Current publication branch: `publication/phase7-3-c2-2-3-b-and-legacy-archive`.
+
+## What is in this repository
+
+| Path | Contents |
+|---|---|
+| `main.py`, `.github/workflows/daily.yml` | The original small extractor and its daily scheduled run. Separate from the Phase 7.3 code. |
+| `src/udemy_common/telegram_auth_service.py` | C2.2.3-B authentication service |
+| `tests/` | Tests for C2.2.3-B |
+| `archive/legacy-project-backup/` | Safe copy of the older project, including Phase 7.3 work before C2.2.3-B |
+
+**The C2.2.3-B files do not run from this repository's root yet.** They import `udemy_common.env_config` and `udemy_common.paths`, and the tests also use the project's `conftest.py`. Those files are only in the archive. The full project exists in the local folder. Moving the current source to the root needs its own authorization.
+
+## Architecture of the Phase 7.3 application
+
+| Part | Role |
+|---|---|
+| `src/udemy_common/` | Shared code without any GUI: runtime paths, credential order, protected credential store, logging, command dispatch, authentication service |
+| `src/udemy_scraper/` | Telegram scraper with checkpoints, gap recovery and backups |
+| `src/udemy_link_manager/` | PySide6 desktop application. It starts the scraper as a separate process and watches its output files. |
+| `config/settings.py` | One place for paths and credential settings |
+
+- Credentials are resolved in this order: operating system environment, protected store (Windows DPAPI), `.env`.
+- The scraper and the authentication service share one lock file, `.extractor.lock`, so only one of them uses the Telegram session at a time.
+
+## Status
+
+Current phase: **7.3, Component 2.2.3**.
+
+| Component | Implementation | Windows evidence | Acceptance |
+|---|---|---|---|
+| Phases 1 to 7.2 | Done, in the old repository | Recorded in their reports | Accepted, per reports |
+| C1 frozen dispatch | Done | Recorded in its reports | Accepted, per reports |
+| C2.1 authentication guard | Done | Recorded in its reports | Accepted, per reports |
+| C2.2.1 credential store | Done | Recorded in its reports | Accepted, per reports |
+| C2.2.2 configuration order | Done | Recorded in its reports | Accepted, per reports |
+| C2.2.3-A test isolation, with A.1 and A.2 | Done | A.2 run `fd47988184c5`: 872 of 872 tests, 60 of 60 checks | No separate operator acceptance is recorded here |
+| **C2.2.3-B authentication service** | **Done, not integrated into any call site** | **DEFERRED / NOT RUN** | **Not accepted. Waiting for operator review.** |
+| C2.2.3-C and later | Not started | None | Not authorized |
+
+### C2.2.3-B test results
+
+Linux workspace only: 149 of 149 new tests passed, and 1018 of 1021 in the full suite. The 3 failures are Linux-only and were there before this component. None of this is Windows evidence. The tests ran in a copy of the full project, not in this repository.
+
+## Decisions
+
+- **Recorded decisions:** DEC-01 to DEC-26 are listed in section 3.1 of the [Component 2 readiness audit](archive/legacy-project-backup/local-project/LINK_MANAGER_PHASE7_3_COMPONENT2_READINESS_AUDIT_REPORT.md).
+- **Set by the operator on 2026-12-22:** this repository is the primary source of truth, completed authorized work is published here, and the old repository stays unchanged.
+- **Superseded:** DEC-23 said that GitHub publication was not authorized. The operator has since authorized it under the workflow in this repository.
+- **Waiting for review:** the C2.2.3-B design choices in section 5 of its report, for example sending the logout request directly.
+
+## Pending verification
+
+1. Windows verification of C2.2.3-B. A runner is prepared but is not published here.
+2. Operator review of C2.2.3-B.
+
+## Security boundaries
+
+- Never publish credentials, session files, account data or runtime data. The full list is in [DEVELOPMENT_WORKFLOW.md](DEVELOPMENT_WORKFLOW.md#never-publish).
+- Earlier public history of both repositories contains exposed credentials. A clean new commit does not remove them. Replacing credentials, ending sessions and any history cleanup are operator tasks.
+- Tests never use real credentials, real sessions or Telegram.
+
+## Protected data
+
+These local files must not change or be published. Stop and report if a hash differs; do not restore them.
+
+| File | SHA-256 |
+|---|---|
+| `data/urls/udemy_links.txt` | `F8D8650886E7281425872399C670591668A67D4739D6EA5BE345B1276A8FFF9B` |
+| `data/urls/latest_run_links.txt` | `E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855` |
+| `data/checkpoints/seen_messages.json` | `8EC4FEB235ABFF9D9AC58A849B469E4237FC065447DAD7E02301BFC4A2736ADE` |
+| `data/state/opened_links.sqlite3` | `24B028ED67AF72D8A3D8DE4E0E7EE2CDEF57CEB8D788799ECC5F73339EA5B30C` |
+| `dist/udemy_coupon_scraper_hardened.zip` | `AA6D49B2C16380710B83B7F223968D831294929B3C78F8C85B1E1C40C91818D4` |
+
+## Tests and environment
+
+- Windows 11 with Python 3.12 is the reference environment. Linux results do not replace it.
+- Packages: `telethon` (tested with 1.45.0), `python-dotenv`, `PySide6-Essentials`, `pytest`. `playwright` is needed only for resolving links.
+- Run these from the full local project, not from this repository's root:
+
+```powershell
+py -3.12 -m pytest tests/test_phase7_3_component2_2_3_b_auth_service.py -q
+py -3.12 -m pytest -q
+py -3.12 scripts/maintenance/scan_secrets.py
+```
+
+Windows runs of C2.2.3-B are deferred until the operator asks for them.
+
+## Known limitations
+
+- The authentication service is not used by the application yet and has no sign-in flow.
+- It has not been tested with real Telegram, a real session or Windows file locking.
+- The archive leaves out some files and sanitizes others. See its [README](archive/legacy-project-backup/README.md).
+- Package versions are not pinned in the older project.
+
+## Next authorized task
+
+None. The operator reviews C2.2.3-B and this publication first. Windows verification, integration, C2.2.3-C and moving the source to the root each need separate authorization.
+
+## Publication log
+
+| Date | Work | Branch | Commit | Tests | Report |
+|---|---|---|---|---|---|
+| 2026-12-22 | C2.2.3-B and legacy archive | `publication/phase7-3-c2-2-3-b-and-legacy-archive` | Given in the publication report | 149 of 149 new, 1018 of 1021 full (Linux) | [Publication report](GITHUB_C2_2_3_B_PUBLICATION_AND_LEGACY_ARCHIVE_REPORT.md) |
+
+## Detailed reports
+
+- [C2.2.3-B implementation report](PHASE7_3_C2_2_3_B_AUTHENTICATION_SERVICE_FOUNDATION_IMPLEMENTATION_REPORT.md)
+- [C2.2.3 readiness audit](archive/legacy-project-backup/local-project/LINK_MANAGER_PHASE7_3_COMPONENT2_2_3_READINESS_AUDIT_REPORT.md)
+- [C2.2.3-A Windows validation](archive/legacy-project-backup/local-project/PHASE7_3_C2_2_3_A_FINAL_WINDOWS_VALIDATION_AND_ACCEPTANCE_REPORT.md)
+- [C2.2.3-A.1 audit](archive/legacy-project-backup/project-workspace/PHASE7_3_C2_2_3_A1_INDEPENDENT_AUDIT_AND_ACCEPTANCE_REPORT.md)
+- [C2.2.3-A.2 report](archive/legacy-project-backup/local-project/PHASE7_3_C2_2_3_A2_DPAPI_AND_TEST_ENVIRONMENT_ISOLATION_IMPLEMENTATION_REPORT.md)
+- [Project takeover and architecture report](archive/legacy-project-backup/local-project/CLAUDE_CODE_PROJECT_TAKEOVER_AND_REVERSE_ENGINEERING_REPORT.md)
+- [Phase 7.1 deployment and architecture audit](archive/legacy-project-backup/old-repository-phase-7.2/LINK_MANAGER_PHASE7_1_DEPLOYMENT_REQUIREMENTS_AND_ARCHITECTURE_AUDIT_REPORT.md)

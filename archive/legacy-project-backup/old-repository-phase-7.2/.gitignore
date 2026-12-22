@@ -1,0 +1,66 @@
+# Environment and credentials
+.env
+*.session
+*.session-journal
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs, state, locks, and temp files
+logs/
+*.log
+*.tmp
+*.oslock
+*.lock
+.extractor.lock
+opened_links.lock
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+
+# Production data, sessions, and backups (never commit user/runtime data)
+data/
+sessions/
+backups/
+data/state/backups/
+*.bak
+*.sqlite3.bak
+
+# Local legacy/scratch artifacts (kept locally, excluded from public GitHub)
+=
+extractor.log
+seen_messages.json
+seen_messages_backup.json
+udemy_links.txt
+udemy_seen_ids.json
+Resourses/
+scratch/
+verify_phase5_9_9_*.py
+phase5_9_9_21_runtime_probe.py
+PHASE5_9_9_*_INTEGRITY_MANIFEST.*
+link-manager-*.md
+
+# Pytest
+.pytest_cache/
+
+# OS files
+Thumbs.db
+.DS_Store
