@@ -1,6 +1,6 @@
 # Project context
 
-Last updated: 2026-12-22 (IST). Read this file first, then [DEVELOPMENT_WORKFLOW.md](DEVELOPMENT_WORKFLOW.md).
+Last updated: 2026-12-23 (IST). Read this file first, then [DEVELOPMENT_WORKFLOW.md](DEVELOPMENT_WORKFLOW.md).
 
 ## Purpose
 
@@ -81,13 +81,16 @@ This was an offline run in the full local project, not in this repository. No li
 
 The operator accepted C2.2.3-B on 2026-12-22 as a standalone authentication module, with limitations. This is not acceptance of application integration and not production validation.
 
-These audit findings remain open:
+These findings are open. F-4 to F-6 come from the audit, and F-12 from the automated Codex review of pull request 8:
 
 | Finding | Subject |
 |---|---|
 | F-4 | There is no local reset for a revoked session |
 | F-5 | If a session file is a link, only the link is removed |
 | F-6 | The reason for a credential failure is lost |
+| F-12 | A caller's rate-limit wait setting can be lost when health checks overlap |
+
+**F-12 is OPEN.** If two health checks overlap on the same Telegram client, and the caller changes the client's rate-limit wait setting between their starts, an earlier value is restored and the caller's change is lost. No session, login or local file is affected. No code or tests have been changed for it, and the REV5 run did not cover this case. See the [review comment](https://github.com/Krnkreddy/udemy-telegram-extractor-automated/pull/8#discussion_r5021256166) and section 12 of the [correction report](PHASE7_3_C2_2_3_B_CORRECTION_IMPLEMENTATION_REPORT.md).
 
 ## Decisions
 
@@ -100,6 +103,7 @@ These audit findings remain open:
 
 1. Live Telegram login and logout with C2.2.3-B. Not performed and not authorized.
 2. C2.2.3-B inside the application. The service is not integrated into any application caller, and integration is not authorized.
+3. Finding F-12. Before application integration it needs a correction, a regression test for overlapping checks with a changed setting, and a new Windows verification. This work is not authorized yet.
 
 ## Security boundaries
 
@@ -137,13 +141,13 @@ The Windows verification of C2.2.3-B is complete (run `24bee34099df`). Another r
 
 - The authentication service is not used by the application yet and has no sign-in flow.
 - It has not been tested with real Telegram or a real session. Its Windows verification was offline.
-- C2.2.3-B findings F-4, F-5 and F-6 are open. See [Status](#c223-b-acceptance-and-open-findings).
+- C2.2.3-B findings F-4, F-5, F-6 and F-12 are open. See [Status](#c223-b-acceptance-and-open-findings).
 - The archive leaves out some files and sanitizes others. See its [README](archive/legacy-project-backup/README.md).
 - Package versions are not pinned in the older project.
 
 ## Next authorized task
 
-None. Live Telegram validation, work on F-4 to F-6, integration, C2.2.3-C and moving the source to the root each need separate authorization.
+None. Live Telegram validation, work on F-4 to F-6 and F-12, integration, C2.2.3-C and moving the source to the root each need separate authorization.
 
 ## Publication log
 

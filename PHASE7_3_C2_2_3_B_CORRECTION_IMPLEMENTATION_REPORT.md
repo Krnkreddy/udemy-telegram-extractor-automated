@@ -4,12 +4,15 @@ Date: 22 December 2026. Publication authorized by the operator on 22 December 20
 
 Updated 22 December 2026: the Windows verification with runner REV5 is recorded in section 15 and the operator's acceptance in section 16. The implementation and correction history below is kept.
 
+Updated 23 December 2026: finding F-12, found by the automated Codex review of pull request 8, is recorded as **open** in section 12, and an inaccurate statement about F-3 in section 3 is corrected. Documentation only. No code or tests were changed for it.
+
 | Question | Answer |
 |---|---|
 | Are F-1, F-2 and F-3 corrected? | **Yes,** in the two authorized files |
 | Linux workspace tests | **194 of 194** focused, **1063 of 1066** full suite. The 3 failures are the known Linux-only ones |
 | Windows verification | **PASSED, offline only.** Runner REV5, run `24bee34099df`, 82 of 82 checks. See section 15 |
 | Accepted by the operator? | **Yes, as a standalone module with limitations.** Not application integration or production validation. See section 16 |
+| Is there an open defect in these corrections? | **Yes, F-12.** A caller's rate-limit wait setting can be lost when health checks overlap. See section 12 |
 
 **All test results in sections 5 to 7 come from a separate Linux workspace. They are not Windows evidence.** The Windows evidence for these files is in section 15. The earlier Windows run `aebe205b9a0c` covers the old version of these files, not this one.
 
@@ -66,7 +69,8 @@ Everything matched, so work could start.
 ### F-3: rate limits
 
 - `_flood_waits_raised()` lowers Telethon's client-wide setting to 0 during the check and restores it afterwards. Both kinds of client use it.
-- Overlapping checks restore the value once, at the end. A value that the caller changes meanwhile is kept.
+- Overlapping checks restore the value once, at the end.
+- **Corrected on 23 December 2026:** this report used to say that a value the caller changes meanwhile is kept. That is not always true. A new value is kept only if it is not 0 and no further check of the same client starts before the running checks end. Otherwise the earlier value is restored. The overlapping case is open finding F-12, see section 12.
 - The description of `probe_client_health()` states that the client should be idle.
 
 ## 4. Test changes
@@ -264,8 +268,36 @@ The confirmed decisions and Option A were followed without change. The nine addi
 8. **A cancellation in the same instant as Telegram's confirmation** can lose the confirmation. Files are then kept.
 9. **The client passed to `check_health(client=...)` should be idle.** A scan running at the same time could end early on a rate limit.
 10. **The correction relies on how Telethon 1.45.0 behaves.** Keep it pinned. Two tests would reveal a change.
-11. Findings F-4, F-5 and F-6 are still open.
+11. Findings F-4, F-5, F-6 and F-12 are still open. F-12 is described below.
 12. The same assistant wrote the design, code, tests and this report. No second person has reviewed them.
+
+### Finding F-12 (OPEN): overlapping health checks can lose the caller's rate-limit setting
+
+| Item | Value |
+|---|---|
+| Status | **OPEN.** Not corrected and not reverified |
+| Found by | Automated Codex review of pull request 8, on 22 December 2026: [review comment](https://github.com/Krnkreddy/udemy-telegram-extractor-automated/pull/8#discussion_r5021256166) |
+| Location | `_flood_waits_raised()` in `src/udemy_common/telegram_auth_service.py` |
+| Why F-12 | The audit report of C2.2.3-B already uses F-1 to F-11 |
+
+**Condition.** This is a race condition. It needs two overlapping health checks on the same Telegram client, and a caller that changes the client's rate-limit wait setting (`flood_sleep_threshold`) between their starts:
+
+1. The first check saves the caller's setting, for example 60, and sets it to 0.
+2. The caller changes the setting, for example to 7.
+3. The second check starts while the first is still running. It sets the value to 0 again but does not save the 7.
+4. When the last check ends, it finds 0 and restores the 60 that was saved first.
+
+**Effect.** The caller's change is lost without a message, and the client continues with the earlier setting. No session, login or local file is affected. The service currently has no application callers.
+
+**Why the tests did not find it.** `test_overlapping_checks_restore_the_setting_once` and `test_a_setting_changed_by_the_caller_meanwhile_is_kept` cover overlapping checks and a changed setting separately, not together. The REV5 results in section 15 remain valid for what those tests cover, but they do not cover this case.
+
+**Required before application integration:**
+
+- a correction of `_flood_waits_raised()`
+- a regression test for this order of events
+- a new Windows verification, because the correction changes the verified file hashes
+
+No code or tests have been changed for this finding. This work is not authorized yet.
 
 ## 13. Final Git state
 
@@ -343,7 +375,7 @@ The runner in the `aebe205b9a0c` run was an older one for the original files, `6
 2. **The monitor covered Python processes only.**
 3. **`.env` and session files were compared by size and modified time,** not by content hashes.
 4. **The GUI smoke test was offline.** It does not show that the full window works.
-5. **Findings F-4, F-5 and F-6 are still open:** no local reset for a revoked session (F-4), only the link is removed if a session file is a link (F-5), and the reason for a credential failure is lost (F-6).
+5. **Findings F-4, F-5 and F-6 are still open:** no local reset for a revoked session (F-4), only the link is removed if a session file is a link (F-5), and the reason for a credential failure is lost (F-6). Finding F-12 was found after this run and is also open, see section 12.
 6. The remaining limitations in section 12 still apply. No part of the application calls the service yet.
 
 ## 16. Operator acceptance
@@ -354,6 +386,7 @@ The runner in the `aebe205b9a0c` run was an older one for the original files, `6
 - This is **not** application integration. No part of the application calls the service yet.
 - This is **not** production validation. No real Telegram connection, login or logout has been tested.
 - Findings F-4, F-5 and F-6 remain open, and all limitations in this report still apply.
+- Finding F-12 was found after this acceptance. It is open and must be corrected and tested before application integration.
 
 ## Appendix A. Git status at preflight
 
