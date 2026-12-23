@@ -90,10 +90,12 @@ These findings are open. F-4 to F-6 come from the audit. F-12 comes from the aut
 | F-6 | The reason for a credential failure is lost |
 | F-12 | A caller's change to the rate-limit wait setting during a health check can be lost, in two separate conditions |
 
-**F-12 is OPEN** (severity P2, as rated by Codex). When a health check ends, the service can restore an earlier rate-limit wait setting over a change that the caller made meanwhile. This happens in two separate conditions:
+**F-12 is OPEN.** When a health check ends, the service can restore an earlier rate-limit wait setting over a change that the caller made meanwhile. This happens in two separate conditions:
 
 - **Condition A, overlapping health checks:** the caller changes the setting while a first check is running, and a second check of the same client starts before the first one ends.
 - **Condition B, no overlap needed:** the caller changes the setting to exactly 0 during a single health check.
+
+Severity: P2, as rated by Codex for the original finding (Condition A). Condition B was subsequently confirmed as a related manifestation of the same defect; it was not separately rated by Codex.
 
 No session, login or local file is affected, and no application code calls the service yet. No code or tests have been changed for F-12. The tests cover overlapping checks and caller changes separately, but not together, and not a change to exactly 0, so the REV5 run did not cover these conditions. See the [review comment](https://github.com/Krnkreddy/udemy-telegram-extractor-automated/pull/8#discussion_r5021256166) and section 12 of the [correction report](PHASE7_3_C2_2_3_B_CORRECTION_IMPLEMENTATION_REPORT.md).
 

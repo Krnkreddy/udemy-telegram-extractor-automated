@@ -276,10 +276,11 @@ The confirmed decisions and Option A were followed without change. The nine addi
 | Item | Value |
 |---|---|
 | Status | **OPEN.** Not corrected and not reverified |
-| Severity | P2, as rated by Codex |
 | Found by | Condition A: automated Codex review of pull request 8, on 22 December 2026, [review comment](https://github.com/Krnkreddy/udemy-telegram-extractor-automated/pull/8#discussion_r5021256166). Condition B: found on 23 December 2026 while checking condition A |
 | Location | `_flood_waits_raised()` in `src/udemy_common/telegram_auth_service.py` |
 | Why F-12 | The audit report of C2.2.3-B already uses F-1 to F-11 |
+
+Severity: P2, as rated by Codex for the original finding (Condition A). Condition B was subsequently confirmed as a related manifestation of the same defect; it was not separately rated by Codex.
 
 **The defect.** During a health check, the service sets the client's rate-limit wait setting (`flood_sleep_threshold`) to 0. When the last running check ends and the setting is 0, the service assumes that the caller did not change it and restores the value it saved first. In two separate conditions that assumption is wrong and the caller's change is lost. **Overlapping health checks are needed for condition A only.**
 
