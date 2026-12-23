@@ -4,6 +4,8 @@ Date: 2026-12-22. Project: `D:\Udemy-Coupon-Scraper-from-CourseFolder-Telegram`
 
 Updated 2026-12-22: Windows verification recorded in section 12 and operator acceptance in section 13. Sections 1 to 11 describe the original version of the service and are otherwise kept as written.
 
+Updated 2026-12-23: open finding F-12 recorded in section 12. Documentation only.
+
 | Status | |
 |---|---|
 | Implemented | B1 to B4 and safe logout, in one new module. No existing file was edited. |
@@ -242,8 +244,19 @@ The Linux results in section 6 remain valid for the original version and are not
 2. **The GUI smoke test was offline.** It does not show that the full window works.
 3. **The open monitor covered Python processes only.**
 4. **`.env` and session files were compared by size and modified time,** not by content hashes.
-5. **Audit findings F-4, F-5 and F-6 remain open.**
+5. **Audit findings F-4, F-5 and F-6 remain open.** Finding F-12, found after this run, is also open. See below.
 6. **The service has no application callers yet.**
+
+### Finding F-12 (OPEN)
+
+The corrected version can lose a change that a caller makes to the client's rate-limit wait setting during a health check. There are two separate conditions:
+
+- **Condition A, overlapping health checks:** the caller changes the setting while a first check is running, and a second check of the same client starts before the first one ends.
+- **Condition B, no overlap needed:** the caller changes the setting to exactly 0 during a single health check.
+
+Severity: P2, as rated by Codex for the original finding (Condition A). Condition B was subsequently confirmed as a related manifestation of the same defect; it was not separately rated by Codex.
+
+F-12 is not fixed. Before application integration it needs a correction, regression tests for both conditions and a new Windows verification. None of this is authorized yet. The details are in section 12 of `PHASE7_3_C2_2_3_B_CORRECTION_IMPLEMENTATION_REPORT.md`.
 
 ## 13. Operator acceptance
 
@@ -253,3 +266,4 @@ The Linux results in section 6 remain valid for the original version and are not
 - This is **not** application integration. No part of the application calls the service yet.
 - This is **not** production validation. No real Telegram connection, login or logout has been tested.
 - Findings F-4, F-5 and F-6 remain open, and all limitations in this report still apply.
+- Finding F-12 was found after this acceptance. It is open and must be corrected and tested before application integration.

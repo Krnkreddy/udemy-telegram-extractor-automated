@@ -4,7 +4,7 @@ Date: 22 December 2026. Publication authorized by the operator on 22 December 20
 
 Updated 22 December 2026: the Windows verification with runner REV5 is recorded in section 15 and the operator's acceptance in section 16. The implementation and correction history below is kept.
 
-Updated 23 December 2026: finding F-12, found by the automated Codex review of pull request 8, is recorded as **open** in section 12, and an inaccurate statement about F-3 in section 3 is corrected. F-12 covers two separate conditions, and only one of them needs overlapping health checks. Documentation only. No code or tests were changed for it.
+Updated 23 December 2026: finding F-12, found by the automated Codex review of pull request 8, is recorded as **open** in section 12, and an inaccurate statement about F-3 in section 3 is corrected. F-12 covers two separate conditions, and only one of them needs overlapping health checks. Documentation only. No code or tests were changed for it. Section 12 also gained a network limitation (item 13) and an unverified observation about threads (item 14), both from the final review of pull request 8.
 
 | Question | Answer |
 |---|---|
@@ -270,6 +270,31 @@ The confirmed decisions and Option A were followed without change. The nine addi
 10. **The correction relies on how Telethon 1.45.0 behaves.** Keep it pinned. Two tests would reveal a change.
 11. Findings F-4, F-5, F-6 and F-12 are still open. F-12 is described below.
 12. The same assistant wrote the design, code, tests and this report. No second person has reviewed them.
+13. **If a client's event loop is already closed, its network connection may stay open briefly,** even after the lock is free. See "Lock release and the network connection" below.
+14. **Use from several threads at the same time is not specified.** See the unverified observation below.
+
+### Lock release and the network connection
+
+| Situation | What the service does | When the lock is freed |
+|---|---|---|
+| The disconnect succeeds, in time or late | Telethon closes the connection and the session file | After the disconnect has completed |
+| The disconnect fails or hangs, and the event loop is still open | Keeps the client and the lock | Only after a later disconnect succeeds |
+| The client's event loop is already closed | The next service operation closes the session file. It cannot run a normal disconnect | Only if the session file closes without an error. Otherwise the lock stays held |
+
+In the last case the service does not close the network connection, and it cannot guarantee when the connection closes. It may stay open briefly until Python or the operating system frees it. Without its event loop, the client can no longer send, receive or reconnect. The lock protects the session file, so its release depends on the session file and not on the network connection.
+
+This was already named as a remaining risk in the approved design. It does not change Option A: session files are still never deleted in the background.
+
+### Unverified observation: use from several threads
+
+**This is not a confirmed defect.** It was inferred by reading the code during the final review of pull request 8. It was not reproduced, and it has no finding ID or severity.
+
+- **What the code shows:** `_UNCLOSED`, the list of clients that could not be closed, is shared by all service objects in the process and has no thread protection. `_acquire_lock()` reads through it, while `release_or_retain()` and `_finish_late()` add and remove entries.
+- **Possible effect:** if one thread changes the list at the moment another thread reads it, Python can raise a `RuntimeError`. `check_health()` handles only the service's own error type, so the health check could fail with an unexpected error instead of returning a report.
+- **When it could matter:** only if several threads use the service at the same time, each with its own event loop, and a client could not be closed normally. Use from one thread is not affected.
+- **Is such use supported?** It is currently unspecified. The service neither promises nor forbids it, and no test covers it. The audit says only that a GUI must call the service from a worker thread. A client that belongs to another running event loop is left alone, but the test for that uses a single thread.
+
+Before application integration, the calling rules should either limit the service to one thread or the shared list should be protected and tested. No code or tests have been changed for this, and that work is not authorized.
 
 ### Finding F-12 (OPEN): a health check can lose the caller's rate-limit setting
 
