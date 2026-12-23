@@ -50,10 +50,10 @@ import sqlite3
 import stat
 import sys
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Set, Tuple, Union
 from urllib.parse import quote
 
 from udemy_common.env_config import (
@@ -356,6 +356,10 @@ class SessionOperationLock:
     def held(self) -> bool:
         return self._handle is not None
 
+    @property
+    def path(self) -> Path:
+        return self._path
+
     def try_acquire(self) -> bool:
         """Make one attempt. False means contention; other failures raise."""
         if self._handle is not None:
@@ -611,6 +615,9 @@ class LogoutResult:
     may have been processed but no answer arrived. ``failure`` explains anything
     that stopped the server-side logout. ``local_files_removed`` is True only when
     the session file and its sidecars are gone.
+
+    ``confirmed_by_earlier_call`` is True when this call sent nothing to Telegram
+    and only continued the local cleanup after a logout confirmed before.
     """
 
     status: LogoutStatus
@@ -619,6 +626,7 @@ class LogoutResult:
     local_files_removed: bool = False
     remaining_files: Tuple[str, ...] = ()
     failure: Optional[HealthReport] = None
+    confirmed_by_earlier_call: bool = False
 
     @property
     def ok(self) -> bool:
@@ -632,6 +640,7 @@ class LogoutResult:
             "local_files_removed": self.local_files_removed,
             "remaining_files": list(self.remaining_files),
             "failure": self.failure.to_dict() if self.failure else None,
+            "confirmed_by_earlier_call": self.confirmed_by_earlier_call,
         }
 
 
@@ -689,6 +698,35 @@ def _classify_client_error(exc: Exception) -> HealthReport:
 # B4 — DIRECT-RPC HEALTH CHECK
 # ═══════════════════════════════════════════════════════════════════════════
 
+# Clients being probed: id -> [number of probes, the caller's own setting].
+_FLOOD_SLEEP_SUSPENDED: Dict[int, List[Any]] = {}
+
+
+@contextmanager
+def _flood_waits_raised(client: Any) -> Iterator[None]:
+    """
+    Make Telethon raise rate limits instead of sleeping through up to a minute.
+
+    Telethon 1.45.0 accepts ``flood_sleep_threshold`` per request but ignores it,
+    so the client's own setting is changed and put back. Overlapping probes of one
+    client restore it once, after the last of them.
+    """
+    if not hasattr(client, "flood_sleep_threshold"):
+        yield
+        return
+    entry = _FLOOD_SLEEP_SUSPENDED.setdefault(id(client), [0, client.flood_sleep_threshold])
+    entry[0] += 1
+    client.flood_sleep_threshold = 0
+    try:
+        yield
+    finally:
+        entry[0] -= 1
+        if entry[0] == 0:
+            del _FLOOD_SLEEP_SUSPENDED[id(client)]
+            if client.flood_sleep_threshold == 0:  # else the caller changed it meanwhile
+                client.flood_sleep_threshold = entry[1]
+
+
 async def probe_client_health(client: Any, *, timeout_seconds: float = 30.0) -> HealthReport:
     """
     Ask Telegram whether ``client`` is authorized, without taking ownership of it.
@@ -697,13 +735,18 @@ async def probe_client_health(client: Any, *, timeout_seconds: float = 30.0) -> 
     not used because Telethon turns every RPC error, including rate limits and
     rejected API credentials, into False. The client is neither connected nor
     disconnected here.
+
+    Rate limits are reported at once instead of being waited out. For that the
+    client's ``flood_sleep_threshold`` is 0 during the probe, so the client should
+    not be running other requests at the same time.
     """
     from telethon.tl.functions.updates import GetStateRequest
 
     if not client.is_connected():
         return HealthReport(AuthStatus.CONNECTION_FAILED, connected=False)
     try:
-        await asyncio.wait_for(client(GetStateRequest()), timeout_seconds)
+        with _flood_waits_raised(client):
+            await asyncio.wait_for(client(GetStateRequest()), timeout_seconds)
     except Exception as exc:
         return _classify_client_error(exc)
     return HealthReport(AuthStatus.AUTHORIZED, connected=True, authorized=True)
@@ -740,29 +783,154 @@ class ClientLease:
 
 
 class _OwnedClient:
-    """Creates at most one client and disconnects it at most once."""
+    """
+    The one client of an operation, together with the lock that protects it.
 
-    def __init__(self, disconnect_timeout: float) -> None:
+    The lock is released only once the client is known to be closed. Until then
+    the object stays in ``_UNCLOSED``.
+    """
+
+    _MAX_ATTEMPTS = 2
+
+    def __init__(self, lock: SessionOperationLock, disconnect_timeout: float) -> None:
         self.client: Any = None
         self.disconnected: Optional[bool] = None
+        self.lock = lock
+        self.loop = asyncio.get_running_loop()
+        self.on_late_close: Optional[Callable[[], None]] = None
         self._timeout = disconnect_timeout
+        self._closing: Optional["asyncio.Task[bool]"] = None
+        self._recovering = False
 
     async def disconnect(self) -> Optional[bool]:
-        """True only when the disconnect completed; None if there was no client."""
-        if self.client is None or self.disconnected is not None:
-            return self.disconnected
-        self.disconnected = False
-        try:
-            pending = self.client.disconnect()
-            if inspect.isawaitable(pending):
-                await asyncio.wait_for(pending, self._timeout)
-            self.disconnected = not self.client.is_connected()
-        except Exception as exc:
-            log.warning("Telegram client did not disconnect cleanly (%s).", type(exc).__name__)
+        """True only when a disconnect completed; None if there was no client."""
+        if self.client is not None and self.disconnected is None:
+            await self._close()
         return self.disconnected
+
+    async def _close(self) -> None:
+        """
+        Disconnect within the time limit, whatever happens to the calling task.
+
+        Cancellation is held back until the outcome is known and then raised. It
+        neither stops nor repeats a disconnect that is under way.
+        """
+        deadline = time.monotonic() + self._timeout
+        cancellation: Optional[asyncio.CancelledError] = None
+        self.disconnected = False
+        for attempt in range(self._MAX_ATTEMPTS):
+            if attempt and time.monotonic() >= deadline:
+                break
+            if self._closing is None:
+                self._closing = asyncio.create_task(self._request_disconnect())
+            while not self._closing.done():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait({self._closing}, timeout=remaining)
+                except asyncio.CancelledError as exc:
+                    cancellation = exc
+            if not self._closing.done():
+                log.warning("Telegram client did not disconnect cleanly (still disconnecting).")
+                break
+            aborted = self._closing.cancelled()
+            self.disconnected = self._collect()
+            if self.disconnected or aborted:
+                break
+        if cancellation is not None:
+            raise cancellation
+
+    async def _request_disconnect(self) -> bool:
+        pending = self.client.disconnect()
+        if inspect.isawaitable(pending):
+            await pending
+        return not self.client.is_connected()
+
+    def _collect(self) -> bool:
+        """Evaluate and clear a finished attempt. An aborted one proves nothing."""
+        closing, self._closing = self._closing, None
+        if closing.cancelled():
+            problem = "CancelledError"
+        elif closing.exception() is not None:
+            problem = type(closing.exception()).__name__
+        elif not closing.result():
+            problem = "still connected"
+        else:
+            return True
+        log.warning("Telegram client did not disconnect cleanly (%s).", problem)
+        return False
+
+    def release_or_retain(self) -> None:
+        """End the operation: free the lock, or keep it with the unclosed client."""
+        if self.client is None or self.disconnected:
+            self.lock.release()
+            return
+        log.warning("The session lock is kept because the Telegram client may still be connected.")
+        _UNCLOSED.add(self)
+        if self._closing is not None:
+            self._closing.add_done_callback(self._closed_late)
+
+    def _closed_late(self, closing: "asyncio.Task[bool]") -> None:
+        # While recover() is waiting for the same attempt, it evaluates it.
+        if closing is self._closing and not self._recovering and self._collect():
+            self._finish_late()
+
+    def _finish_late(self) -> None:
+        self.disconnected = True
+        _UNCLOSED.discard(self)
+        try:
+            if self.on_late_close is not None:
+                self.on_late_close()  # still under the lock
+        finally:
+            self.lock.release()
+
+    async def recover(self) -> bool:
+        """Try again to close a retained client. True once its lock is released."""
+        if self._recovering:
+            return False
+        own_loop = self.loop is asyncio.get_running_loop()
+        if not own_loop and not self.loop.is_closed():
+            return False
+        self._recovering = True
+        try:
+            if own_loop:
+                await self._close()
+            else:
+                self.disconnected = self._close_abandoned_session()
+        finally:
+            self._recovering = False
+            if self.disconnected:
+                self._finish_late()
+            elif own_loop and self._closing is not None:
+                self._closing.add_done_callback(self._closed_late)
+        return bool(self.disconnected)
+
+    def _close_abandoned_session(self) -> bool:
+        """
+        Close the session file of a client whose event loop is closed.
+
+        Without its loop the client cannot send, receive, or reconnect. The lock
+        still stays held unless the session file is closed without an error.
+        """
+        try:
+            self.client.session.close()
+        except Exception as exc:
+            log.warning("Abandoned session file was not closed (%s).", type(exc).__name__)
+            return False
+        return True
+
+
+# Clients that could not be closed. Keeps them, their disconnect task, and their
+# lock alive when the operation and the service object are gone.
+_UNCLOSED: Set[_OwnedClient] = set()
 
 
 FileIdentity = Tuple[int, int, int, int]
+
+
+def _same_path(first: Path, second: Path) -> bool:
+    return os.path.normcase(os.path.abspath(first)) == os.path.normcase(os.path.abspath(second))
 
 
 def _file_identity(path: Path) -> Optional[FileIdentity]:
@@ -771,6 +939,20 @@ def _file_identity(path: Path) -> Optional[FileIdentity]:
     except OSError:
         return None
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+@dataclass
+class _PendingCleanup:
+    """
+    The session file of a confirmed logout, so a later sign-in is never mistaken for it.
+
+    ``identity`` is None until the client is closed, because Telethon still writes
+    to the file while disconnecting.
+    """
+
+    original: Optional[FileIdentity]
+    identity: Optional[FileIdentity] = None
+    client_closed: bool = False
 
 
 class TelegramAuthService:
@@ -807,10 +989,8 @@ class TelegramAuthService:
         self._connect_timeout = connect_timeout_seconds
         self._rpc_timeout = rpc_timeout_seconds
         self._disconnect_timeout = disconnect_timeout_seconds
-        # After a confirmed logout whose file removal did not finish: the session
-        # file as it was left, so a later sign-in is never mistaken for it.
-        self._cleanup_pending = False
-        self._cleanup_identity: Optional[FileIdentity] = None
+        # A confirmed logout whose files are not removed yet.
+        self._pending_cleanup: Optional[_PendingCleanup] = None
 
     def inspect_session(self) -> SessionInspection:
         """Read-only local inspection. Needs no lock, credentials, or network."""
@@ -826,7 +1006,7 @@ class TelegramAuthService:
         propagate unchanged, after the client is disconnected and the lock released.
         """
         async with self._session_client() as owned:
-            report = await self._probe_owned(owned.client)
+            report = await probe_client_health(owned.client, timeout_seconds=self._rpc_timeout)
             if not report.ok:
                 disconnected = await owned.disconnect()
                 raise TelegramAuthServiceError(replace(report, client_disconnected=disconnected))
@@ -834,7 +1014,10 @@ class TelegramAuthService:
             try:
                 yield lease
             finally:
-                lease.client_disconnected = await owned.disconnect()
+                try:
+                    await owned.disconnect()
+                finally:
+                    lease.client_disconnected = owned.disconnected
 
     async def check_health(self, client: Any = None) -> HealthReport:
         """
@@ -848,7 +1031,7 @@ class TelegramAuthService:
         owned: Optional[_OwnedClient] = None
         try:
             async with self._session_client() as owned:
-                report = await self._probe_owned(owned.client)
+                report = await probe_client_health(owned.client, timeout_seconds=self._rpc_timeout)
         except TelegramAuthServiceError as exc:
             report = exc.report
         if owned is None:
@@ -861,13 +1044,14 @@ class TelegramAuthService:
 
         Does nothing unless the caller passes ``confirmed=True``. Local files are
         kept unless the server confirmed the logout *and* the client disconnected.
-        Repeating the call is safe: it finishes an incomplete removal from an
-        earlier confirmed logout of this instance, or reports that no local session
-        exists.
+        Repeating the call is safe: after an earlier confirmed logout of this
+        instance it only finishes the disconnect and the removal, without asking
+        Telegram again (``confirmed_by_earlier_call``). Otherwise it reports that no
+        local session exists.
         """
         if confirmed is not True:
             return LogoutResult(LogoutStatus.NOT_CONFIRMED)
-        if self._cleanup_pending:
+        if self._pending_cleanup is not None:
             finished = await self._finish_pending_cleanup()
             if finished is not None:
                 return finished
@@ -896,7 +1080,15 @@ class TelegramAuthService:
                     refused = isinstance(exc, errors.RPCError) and not isinstance(
                         exc, (errors.ServerError, errors.TimedOutError)
                     )
-                disconnected = await owned.disconnect()
+                if failure is None:
+                    # Before the next await, so that nothing can lose this fact.
+                    self._remember_logout(owned)
+                try:
+                    disconnected = await owned.disconnect()
+                except asyncio.CancelledError:
+                    if failure is None and owned.disconnected:
+                        self._remove_session_files()
+                    raise
 
                 if failure is not None:
                     log.warning("Telegram logout was not confirmed (%s).", failure.status.value)
@@ -948,6 +1140,11 @@ class TelegramAuthService:
 
     async def _acquire_lock(self) -> SessionOperationLock:
         lock = SessionOperationLock(self._lock_file or self._paths().scraper_lock_file)
+        for unclosed in [item for item in _UNCLOSED if _same_path(item.lock.path, lock.path)]:
+            if not await unclosed.recover():
+                raise TelegramAuthServiceError(
+                    HealthReport(AuthStatus.LOCK_BUSY, client_disconnected=False)
+                )
         try:
             await lock.acquire_async(self._lock_timeout)
             return lock
@@ -967,12 +1164,18 @@ class TelegramAuthService:
             pass  # reported below, after the state of the session is known
 
         lock = await self._acquire_lock()
-        owned = _OwnedClient(self._disconnect_timeout)
+        owned = _OwnedClient(lock, self._disconnect_timeout)
         try:
             session = inspect_session(self._stem())
             blocked = self._blocked_status(session, credentials)
             if blocked is not None:
                 raise TelegramAuthServiceError(HealthReport(blocked, session=session))
+            if self._is_logged_out_session():
+                # Opening it again would change the file, and the remaining cleanup
+                # would then take it for a newer session.
+                raise TelegramAuthServiceError(
+                    HealthReport(AuthStatus.UNAUTHORIZED, authorized=False, session=session)
+                )
             failure = await self._connect(owned, credentials)
             if failure is not None:
                 disconnected = await owned.disconnect()
@@ -984,7 +1187,7 @@ class TelegramAuthService:
             try:
                 await owned.disconnect()
             finally:
-                lock.release()
+                owned.release_or_retain()
 
     @staticmethod
     def _blocked_status(
@@ -1011,22 +1214,28 @@ class TelegramAuthService:
             return _classify_client_error(exc)
         return None
 
-    async def _probe_owned(self, client: Any) -> HealthReport:
-        # Telethon would otherwise sleep through rate limits of up to a minute.
-        # The caller's setting is restored before the client is handed over.
-        previous = getattr(client, "flood_sleep_threshold", None)
-        client.flood_sleep_threshold = 0
-        try:
-            return await probe_client_health(client, timeout_seconds=self._rpc_timeout)
-        finally:
-            client.flood_sleep_threshold = previous
-
     def _session_files(self) -> List[Path]:
         path = session_file_path(self._stem())
         return [path] + [_sidecar_path(path, suffix) for suffix in SESSION_SIDECAR_SUFFIXES]
 
     def _existing_files(self) -> Tuple[str, ...]:
         return tuple(path.name for path in self._session_files() if os.path.lexists(path))
+
+    def _remember_logout(self, owned: _OwnedClient) -> None:
+        session_file = self._session_files()[0]
+        pending = _PendingCleanup(_file_identity(session_file))
+        self._pending_cleanup = pending
+
+        def closed() -> None:
+            pending.client_closed = True
+            pending.identity = _file_identity(session_file)
+            # Same device and file number: Telethon's own last writes are fine, a
+            # replaced file is not.
+            if (pending.identity or ())[:2] != (pending.original or ())[:2]:
+                if self._pending_cleanup is pending:
+                    self._pending_cleanup = None
+
+        owned.on_late_close = closed
 
     def _remove_session_files(self) -> LogoutResult:
         """Call only after a confirmed logout and a completed disconnect."""
@@ -1039,8 +1248,10 @@ class TelegramAuthService:
                 log.warning("Session file removal is incomplete (%s).", type(exc).__name__)
                 break
         remaining = self._existing_files()
-        self._cleanup_pending = bool(remaining)
-        self._cleanup_identity = _file_identity(self._session_files()[0])
+        identity = _file_identity(self._session_files()[0])
+        self._pending_cleanup = (
+            _PendingCleanup(identity, identity, client_closed=True) if remaining else None
+        )
         return LogoutResult(
             LogoutStatus.LOGGED_OUT_CLEANUP_INCOMPLETE if remaining else LogoutStatus.LOGGED_OUT,
             server_logged_out=True,
@@ -1049,26 +1260,44 @@ class TelegramAuthService:
             remaining_files=remaining,
         )
 
+    def _is_logged_out_session(self) -> bool:
+        """
+        Whether the local file is still the one of a confirmed logout.
+
+        Call only with the lock held. Forgets the logout if the file was replaced.
+        """
+        pending = self._pending_cleanup
+        if pending is None:
+            return False
+        session_file = self._session_files()[0]
+        identity = _file_identity(session_file)
+        if identity == pending.identity and (
+            identity is not None or not os.path.lexists(session_file)
+        ):
+            return True
+        self._pending_cleanup = None
+        return False
+
     async def _finish_pending_cleanup(self) -> Optional[LogoutResult]:
-        """Remove files of an already logged-out session, unless they were replaced."""
+        """Continue an already confirmed logout, unless its files were replaced."""
+        pending = self._pending_cleanup
         try:
             lock = await self._acquire_lock()
         except TelegramAuthServiceError as exc:
+            closed = pending.client_closed
             return LogoutResult(
-                LogoutStatus.LOGGED_OUT_CLEANUP_INCOMPLETE,
+                LogoutStatus.LOGGED_OUT_CLEANUP_INCOMPLETE
+                if closed
+                else LogoutStatus.LOGGED_OUT_DISCONNECT_FAILED,
                 server_logged_out=True,
-                client_disconnected=True,
+                client_disconnected=closed,
                 remaining_files=self._existing_files(),
                 failure=exc.report,
+                confirmed_by_earlier_call=True,
             )
         try:
-            session_file = self._session_files()[0]
-            unchanged = _file_identity(session_file) == self._cleanup_identity and (
-                self._cleanup_identity is not None or not os.path.lexists(session_file)
-            )
-            if not unchanged:
-                self._cleanup_pending = False
+            if not self._is_logged_out_session():
                 return None
-            return self._remove_session_files()
+            return replace(self._remove_session_files(), confirmed_by_earlier_call=True)
         finally:
             lock.release()
