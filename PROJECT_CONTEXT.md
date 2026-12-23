@@ -81,16 +81,21 @@ This was an offline run in the full local project, not in this repository. No li
 
 The operator accepted C2.2.3-B on 2026-12-22 as a standalone authentication module, with limitations. This is not acceptance of application integration and not production validation.
 
-These findings are open. F-4 to F-6 come from the audit, and F-12 from the automated Codex review of pull request 8:
+These findings are open. F-4 to F-6 come from the audit. F-12 comes from the automated Codex review of pull request 8 and the check that followed it:
 
 | Finding | Subject |
 |---|---|
 | F-4 | There is no local reset for a revoked session |
 | F-5 | If a session file is a link, only the link is removed |
 | F-6 | The reason for a credential failure is lost |
-| F-12 | A caller's rate-limit wait setting can be lost when health checks overlap |
+| F-12 | A caller's change to the rate-limit wait setting during a health check can be lost, in two separate conditions |
 
-**F-12 is OPEN.** If two health checks overlap on the same Telegram client, and the caller changes the client's rate-limit wait setting between their starts, an earlier value is restored and the caller's change is lost. No session, login or local file is affected. No code or tests have been changed for it, and the REV5 run did not cover this case. See the [review comment](https://github.com/Krnkreddy/udemy-telegram-extractor-automated/pull/8#discussion_r5021256166) and section 12 of the [correction report](PHASE7_3_C2_2_3_B_CORRECTION_IMPLEMENTATION_REPORT.md).
+**F-12 is OPEN** (severity P2, as rated by Codex). When a health check ends, the service can restore an earlier rate-limit wait setting over a change that the caller made meanwhile. This happens in two separate conditions:
+
+- **Condition A, overlapping health checks:** the caller changes the setting while a first check is running, and a second check of the same client starts before the first one ends.
+- **Condition B, no overlap needed:** the caller changes the setting to exactly 0 during a single health check.
+
+No session, login or local file is affected, and no application code calls the service yet. No code or tests have been changed for F-12. The tests cover overlapping checks and caller changes separately, but not together, and not a change to exactly 0, so the REV5 run did not cover these conditions. See the [review comment](https://github.com/Krnkreddy/udemy-telegram-extractor-automated/pull/8#discussion_r5021256166) and section 12 of the [correction report](PHASE7_3_C2_2_3_B_CORRECTION_IMPLEMENTATION_REPORT.md).
 
 ## Decisions
 
@@ -103,7 +108,7 @@ These findings are open. F-4 to F-6 come from the audit, and F-12 from the autom
 
 1. Live Telegram login and logout with C2.2.3-B. Not performed and not authorized.
 2. C2.2.3-B inside the application. The service is not integrated into any application caller, and integration is not authorized.
-3. Finding F-12. Before application integration it needs a correction, a regression test for overlapping checks with a changed setting, and a new Windows verification. This work is not authorized yet.
+3. Finding F-12. Before application integration it needs a correction for both conditions, regression tests for both, and a new Windows verification. This work is not authorized yet.
 
 ## Security boundaries
 

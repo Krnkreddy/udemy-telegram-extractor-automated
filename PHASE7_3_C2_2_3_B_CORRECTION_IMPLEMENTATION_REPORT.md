@@ -4,7 +4,7 @@ Date: 22 December 2026. Publication authorized by the operator on 22 December 20
 
 Updated 22 December 2026: the Windows verification with runner REV5 is recorded in section 15 and the operator's acceptance in section 16. The implementation and correction history below is kept.
 
-Updated 23 December 2026: finding F-12, found by the automated Codex review of pull request 8, is recorded as **open** in section 12, and an inaccurate statement about F-3 in section 3 is corrected. Documentation only. No code or tests were changed for it.
+Updated 23 December 2026: finding F-12, found by the automated Codex review of pull request 8, is recorded as **open** in section 12, and an inaccurate statement about F-3 in section 3 is corrected. F-12 covers two separate conditions, and only one of them needs overlapping health checks. Documentation only. No code or tests were changed for it.
 
 | Question | Answer |
 |---|---|
@@ -12,7 +12,7 @@ Updated 23 December 2026: finding F-12, found by the automated Codex review of p
 | Linux workspace tests | **194 of 194** focused, **1063 of 1066** full suite. The 3 failures are the known Linux-only ones |
 | Windows verification | **PASSED, offline only.** Runner REV5, run `24bee34099df`, 82 of 82 checks. See section 15 |
 | Accepted by the operator? | **Yes, as a standalone module with limitations.** Not application integration or production validation. See section 16 |
-| Is there an open defect in these corrections? | **Yes, F-12.** A caller's rate-limit wait setting can be lost when health checks overlap. See section 12 |
+| Is there an open defect in these corrections? | **Yes, F-12.** A caller's change to the rate-limit wait setting during a health check can be lost, in two separate conditions. See section 12 |
 
 **All test results in sections 5 to 7 come from a separate Linux workspace. They are not Windows evidence.** The Windows evidence for these files is in section 15. The earlier Windows run `aebe205b9a0c` covers the old version of these files, not this one.
 
@@ -70,7 +70,7 @@ Everything matched, so work could start.
 
 - `_flood_waits_raised()` lowers Telethon's client-wide setting to 0 during the check and restores it afterwards. Both kinds of client use it.
 - Overlapping checks restore the value once, at the end.
-- **Corrected on 23 December 2026:** this report used to say that a value the caller changes meanwhile is kept. That is not always true. A new value is kept only if it is not 0 and no further check of the same client starts before the running checks end. Otherwise the earlier value is restored. The overlapping case is open finding F-12, see section 12.
+- **Corrected on 23 December 2026:** this report used to say that a value the caller changes meanwhile is kept. That is not always true. The change is lost if another check of the same client starts before the running one ends (condition A), or if the new value is exactly 0, even without overlapping checks (condition B). The earlier value is then restored. Both conditions are open finding F-12, see section 12.
 - The description of `probe_client_health()` states that the client should be idle.
 
 ## 4. Test changes
@@ -271,30 +271,41 @@ The confirmed decisions and Option A were followed without change. The nine addi
 11. Findings F-4, F-5, F-6 and F-12 are still open. F-12 is described below.
 12. The same assistant wrote the design, code, tests and this report. No second person has reviewed them.
 
-### Finding F-12 (OPEN): overlapping health checks can lose the caller's rate-limit setting
+### Finding F-12 (OPEN): a health check can lose the caller's rate-limit setting
 
 | Item | Value |
 |---|---|
 | Status | **OPEN.** Not corrected and not reverified |
-| Found by | Automated Codex review of pull request 8, on 22 December 2026: [review comment](https://github.com/Krnkreddy/udemy-telegram-extractor-automated/pull/8#discussion_r5021256166) |
+| Severity | P2, as rated by Codex |
+| Found by | Condition A: automated Codex review of pull request 8, on 22 December 2026, [review comment](https://github.com/Krnkreddy/udemy-telegram-extractor-automated/pull/8#discussion_r5021256166). Condition B: found on 23 December 2026 while checking condition A |
 | Location | `_flood_waits_raised()` in `src/udemy_common/telegram_auth_service.py` |
 | Why F-12 | The audit report of C2.2.3-B already uses F-1 to F-11 |
 
-**Condition.** This is a race condition. It needs two overlapping health checks on the same Telegram client, and a caller that changes the client's rate-limit wait setting (`flood_sleep_threshold`) between their starts:
+**The defect.** During a health check, the service sets the client's rate-limit wait setting (`flood_sleep_threshold`) to 0. When the last running check ends and the setting is 0, the service assumes that the caller did not change it and restores the value it saved first. In two separate conditions that assumption is wrong and the caller's change is lost. **Overlapping health checks are needed for condition A only.**
+
+**Condition A: overlapping health checks.** This is a race condition between two health checks on the same client:
 
 1. The first check saves the caller's setting, for example 60, and sets it to 0.
-2. The caller changes the setting, for example to 7.
-3. The second check starts while the first is still running. It sets the value to 0 again but does not save the 7.
-4. When the last check ends, it finds 0 and restores the 60 that was saved first.
+2. The caller changes the setting, for example to 7, while the first check is running.
+3. A second check starts before the first one ends. It sets the value to 0 again but does not save the 7.
+4. When the last check ends, it finds 0 and restores the 60.
+
+**Condition B: a change to exactly 0, without overlap.** A single health check is enough:
+
+1. The check saves the caller's setting, for example 60, and sets it to 0.
+2. The caller sets it to exactly 0 while the check is running.
+3. When the check ends, it cannot tell the caller's 0 from its own and restores the 60.
+
+**How it was confirmed.** Both conditions follow from the code. They were also reproduced by running only this function on its own, outside the test suite, without Telethon or a network connection. This is not Windows evidence.
 
 **Effect.** The caller's change is lost without a message, and the client continues with the earlier setting. No session, login or local file is affected. The service currently has no application callers.
 
-**Why the tests did not find it.** `test_overlapping_checks_restore_the_setting_once` and `test_a_setting_changed_by_the_caller_meanwhile_is_kept` cover overlapping checks and a changed setting separately, not together. The REV5 results in section 15 remain valid for what those tests cover, but they do not cover this case.
+**Why the tests did not find it.** `test_overlapping_checks_restore_the_setting_once` and `test_a_setting_changed_by_the_caller_meanwhile_is_kept` cover overlapping checks and a changed setting separately, not together. The second test changes the setting to 7, so a change to exactly 0 is not covered either. The REV5 results in section 15 remain valid for what the tests cover, but they do not cover these two conditions.
 
 **Required before application integration:**
 
-- a correction of `_flood_waits_raised()`
-- a regression test for this order of events
+- a correction of `_flood_waits_raised()` for both conditions
+- regression tests for both conditions
 - a new Windows verification, because the correction changes the verified file hashes
 
 No code or tests have been changed for this finding. This work is not authorized yet.
