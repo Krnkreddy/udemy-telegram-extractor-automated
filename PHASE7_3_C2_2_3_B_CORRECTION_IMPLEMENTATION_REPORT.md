@@ -287,14 +287,16 @@ This was already named as a remaining risk in the approved design. It does not c
 
 ### Unverified observation: use from several threads
 
-**This is not a confirmed defect.** It was inferred by reading the code during the final review of pull request 8. It was not reproduced, and it has no finding ID or severity.
+**This is not a confirmed defect.** It was inferred by reading the code during the final review of pull request 8. It was not reproduced in the service, and it has no finding ID or severity.
 
-- **What the code shows:** `_UNCLOSED`, the list of clients that could not be closed, is shared by all service objects in the process and has no thread protection. `_acquire_lock()` reads through it, while `release_or_retain()` and `_finish_late()` add and remove entries.
-- **Possible effect:** if one thread changes the list at the moment another thread reads it, Python can raise a `RuntimeError`. `check_health()` handles only the service's own error type, so the health check could fail with an unexpected error instead of returning a report.
+- **What the code shows:** `_UNCLOSED` holds the clients that could not be closed. It is a Python `set`, not a list. All service objects in the process share it, and it has no thread protection. `_acquire_lock()` iterates over it, while `release_or_retain()` adds entries and `_finish_late()` removes them.
+- **Possible effect 1, an unexpected error:** Python raises `RuntimeError: Set changed size during iteration` if a set grows or shrinks while it is being iterated. A list does not do this. `_acquire_lock()` calls a Python function for each entry, so another thread can run in between. The error would not be handled there, and `check_health()` and `logout()` handle only the service's own error type, so it would reach the caller.
+- **Possible effect 2, an outdated answer:** a thread can still see a client that another thread has just finished closing. If that client belongs to another running event loop, the operation reports `lock_busy` although the lock was just freed. Trying again should then work.
+- **Evidence:** the rule about sets was confirmed with plain Python objects, outside the project. Neither effect was reproduced with the service, and how likely they are is unknown.
 - **When it could matter:** only if several threads use the service at the same time, each with its own event loop, and a client could not be closed normally. Use from one thread is not affected.
 - **Is such use supported?** It is currently unspecified. The service neither promises nor forbids it, and no test covers it. The audit says only that a GUI must call the service from a worker thread. A client that belongs to another running event loop is left alone, but the test for that uses a single thread.
 
-Before application integration, the calling rules should either limit the service to one thread or the shared list should be protected and tested. No code or tests have been changed for this, and that work is not authorized.
+Before application integration, the calling rules should either limit the service to one thread or the shared set should be protected and tested. No code or tests have been changed for this, and that work is not authorized.
 
 ### Finding F-12 (OPEN): a health check can lose the caller's rate-limit setting
 

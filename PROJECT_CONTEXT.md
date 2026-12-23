@@ -99,7 +99,7 @@ Severity: P2, as rated by Codex for the original finding (Condition A). Conditio
 
 No session, login or local file is affected, and no application code calls the service yet. No code or tests have been changed for F-12. The tests cover overlapping checks and caller changes separately, but not together, and not a change to exactly 0, so the REV5 run did not cover these conditions. See the [review comment](https://github.com/Krnkreddy/udemy-telegram-extractor-automated/pull/8#discussion_r5021256166) and section 12 of the [correction report](PHASE7_3_C2_2_3_B_CORRECTION_IMPLEMENTATION_REPORT.md).
 
-**Unverified observation, not a confirmed defect:** the service's shared list of unclosed clients has no thread protection. If several threads use the service at the same time, a health check could in theory fail with an unexpected error. This was inferred from the code and not reproduced. Whether such use is supported is currently unspecified. See section 12 of the correction report.
+**Unverified observation, not a confirmed defect:** the service keeps unclosed clients in a shared Python `set` without thread protection. If several threads use the service at the same time, an operation could in theory fail with an unexpected `RuntimeError`, or report `lock_busy` although the lock was just freed. This was inferred from the code and not reproduced in the service. Whether such use is supported is currently unspecified. See section 12 of the correction report.
 
 ## Decisions
 
@@ -113,7 +113,7 @@ No session, login or local file is affected, and no application code calls the s
 1. Live Telegram login and logout with C2.2.3-B. Not performed and not authorized.
 2. C2.2.3-B inside the application. The service is not integrated into any application caller, and integration is not authorized.
 3. Finding F-12. Before application integration it needs a correction for both conditions, regression tests for both, and a new Windows verification. This work is not authorized yet.
-4. Use of C2.2.3-B from several threads. Before application integration, decide whether it is supported. If it is, the shared list of unclosed clients needs protection and tests. This work is not authorized yet.
+4. Use of C2.2.3-B from several threads. Before application integration, decide whether it is supported. If it is, the shared set of unclosed clients needs protection and tests. This work is not authorized yet.
 
 ## Security boundaries
 
