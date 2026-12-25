@@ -698,8 +698,35 @@ def _classify_client_error(exc: Exception) -> HealthReport:
 # B4 — DIRECT-RPC HEALTH CHECK
 # ═══════════════════════════════════════════════════════════════════════════
 
-# Clients being probed: id -> [number of probes, the caller's own setting].
-_FLOOD_SLEEP_SUSPENDED: Dict[int, List[Any]] = {}
+
+class _SuspendedFloodSleep(int):
+    """
+    A 0 that can be told apart, by identity, from a 0 set by the caller.
+
+    It counts as true because Telethon's setter stores ``value or 0``, which would
+    replace it with a plain 0 otherwise.
+    """
+
+    def __bool__(self) -> bool:
+        return True
+
+
+@dataclass
+class _FloodSleepSuspension:
+    """
+    Running probes of one client.
+
+    The caller's setting is the client's current value, unless that value is
+    ``marker``. Then it is ``caller_value``.
+    """
+
+    caller_value: Any
+    marker: Any = field(default_factory=_SuspendedFloodSleep)
+    probes: int = 0
+
+
+# Clients being probed, by id. The running probes keep the client alive.
+_FLOOD_SLEEP_SUSPENDED: Dict[int, _FloodSleepSuspension] = {}
 
 
 @contextmanager
@@ -709,22 +736,31 @@ def _flood_waits_raised(client: Any) -> Iterator[None]:
 
     Telethon 1.45.0 accepts ``flood_sleep_threshold`` per request but ignores it,
     so the client's own setting is changed and put back. Overlapping probes of one
-    client restore it once, after the last of them.
+    client restore it once, after the last of them. A value the caller sets
+    meanwhile is kept, including 0.
+
+    Entering and leaving must stay free of ``await``: that is what keeps tasks of
+    one event loop apart. Other threads are not covered.
     """
     if not hasattr(client, "flood_sleep_threshold"):
         yield
         return
-    entry = _FLOOD_SLEEP_SUSPENDED.setdefault(id(client), [0, client.flood_sleep_threshold])
-    entry[0] += 1
-    client.flood_sleep_threshold = 0
+    current = client.flood_sleep_threshold
+    entry = _FLOOD_SLEEP_SUSPENDED.get(id(client))
+    if entry is None:
+        entry = _FLOOD_SLEEP_SUSPENDED[id(client)] = _FloodSleepSuspension(current)
+    elif current is not entry.marker:  # the caller changed it since
+        entry.caller_value = current
+    entry.probes += 1
     try:
+        client.flood_sleep_threshold = entry.marker
         yield
     finally:
-        entry[0] -= 1
-        if entry[0] == 0:
+        entry.probes -= 1
+        if entry.probes == 0:
             del _FLOOD_SLEEP_SUSPENDED[id(client)]
-            if client.flood_sleep_threshold == 0:  # else the caller changed it meanwhile
-                client.flood_sleep_threshold = entry[1]
+            if client.flood_sleep_threshold is entry.marker:  # else the caller changed it
+                client.flood_sleep_threshold = entry.caller_value
 
 
 async def probe_client_health(client: Any, *, timeout_seconds: float = 30.0) -> HealthReport:
@@ -737,8 +773,13 @@ async def probe_client_health(client: Any, *, timeout_seconds: float = 30.0) -> 
     disconnected here.
 
     Rate limits are reported at once instead of being waited out. For that the
-    client's ``flood_sleep_threshold`` is 0 during the probe, so the client should
-    not be running other requests at the same time.
+    client's ``flood_sleep_threshold`` equals 0 during the probe, so the client
+    should not be running other requests at the same time. It is a private marker
+    that counts as true, so compare it with a number and do not test its truth.
+
+    A value set by the caller meanwhile is kept, including 0, if it is set on the
+    client's own event loop. Overlapping probes through both a client and its
+    takeout wrapper are not supported.
     """
     from telethon.tl.functions.updates import GetStateRequest
 
