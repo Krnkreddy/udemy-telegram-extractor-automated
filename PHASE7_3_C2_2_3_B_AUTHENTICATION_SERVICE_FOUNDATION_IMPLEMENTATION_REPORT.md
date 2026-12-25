@@ -6,13 +6,15 @@ Updated 2026-12-22: Windows verification recorded in section 12 and operator acc
 
 Updated 2026-12-23: open finding F-12 recorded in section 12. Documentation only.
 
+Updated 2026-12-24: F-12 is **closed**. The correction was verified on Windows and accepted by the operator, see section 14. Documentation only.
+
 | Status | |
 |---|---|
 | Implemented | B1 to B4 and safe logout, in one new module. No existing file was edited. |
 | Locally tested | Linux workspace copy: 149 of 149 new tests pass; full suite 1018 of 1021. The 3 failures are Linux-only and predate this change. |
 | Not tested | Real Telegram, a real session file, real credentials |
-| Windows verification | **PASSED, offline only.** The corrected version passed 82 of 82 checks in run `24bee34099df`. See section 12. |
-| Acceptance | **Accepted by the operator as a standalone module with limitations.** Not application integration or production validation. See section 13. |
+| Windows verification | **PASSED, offline only.** The version with the F-1 to F-3 corrections passed 82 of 82 checks in run `24bee34099df`, see section 12. The current version, with the F-12 correction, passed 82 of 82 checks in run `7c791daf8306`, see section 14. |
+| Acceptance | **Accepted by the operator as a standalone module with limitations.** Not application integration or production validation. See section 13. The F-12 correction was accepted on 2026-12-24, see section 14. |
 
 ## 1. Preflight
 
@@ -191,6 +193,8 @@ Review this component. The recommended next bounded task is the Windows verifica
 
 ## 12. Windows verification of the corrected version (REV5)
 
+**Later version:** this section covers the version before the F-12 correction. The verification of the current version is in section 14.
+
 **Passed on 2026-12-22: 82 of 82 checks, exit code 0.** This was an offline verification. It is not a live Telegram test. The operator's acceptance is recorded separately in section 13.
 
 ### What was verified
@@ -244,10 +248,12 @@ The Linux results in section 6 remain valid for the original version and are not
 2. **The GUI smoke test was offline.** It does not show that the full window works.
 3. **The open monitor covered Python processes only.**
 4. **`.env` and session files were compared by size and modified time,** not by content hashes.
-5. **Audit findings F-4, F-5 and F-6 remain open.** Finding F-12, found after this run, is also open. See below.
+5. **Audit findings F-4, F-5 and F-6 remain open.** Finding F-12 was found after this run and has been closed since. See below and section 14.
 6. **The service has no application callers yet.**
 
-### Finding F-12 (OPEN)
+### Finding F-12 (CLOSED on 24 December 2026)
+
+**F-12 is closed: verified correction, accepted by the operator, with limitations. See section 14.** The text below is the original record of 23 December 2026, from before the correction. It describes the version verified in this section.
 
 The corrected version can lose a change that a caller makes to the client's rate-limit wait setting during a health check. There are two separate conditions:
 
@@ -267,3 +273,61 @@ F-12 is not fixed. Before application integration it needs a correction, regress
 - This is **not** production validation. No real Telegram connection, login or logout has been tested.
 - Findings F-4, F-5 and F-6 remain open, and all limitations in this report still apply.
 - Finding F-12 was found after this acceptance. It is open and must be corrected and tested before application integration.
+
+**Update of 24 December 2026:** the last point is history. F-12 has been corrected, verified on Windows and closed, see section 14. The other points still apply.
+
+## 14. Closure of F-12: Windows verification with REV6 and acceptance
+
+**F-12 is closed. The operator accepted the correction on 24 December 2026, based on the Windows run `7c791daf8306`.** The full record is in `PHASE7_3_C2_2_3_B_F12_CORRECTION_IMPLEMENTATION_REPORT.md`.
+
+### Current files
+
+These versions replace those in section 12:
+
+| File | SHA-256 |
+|---|---|
+| `src/udemy_common/telegram_auth_service.py` | `9C6B775AE2103D0E850AE47F80E04669DCE9BD3F1A10E89E760B375A310D7294` |
+| `tests/test_phase7_3_component2_2_3_b_auth_service.py` | `A54335E40BFE1DFFFCBFD97248AE06AEE72EAED9AC03CCC6A0EB39E4EA846DA0` |
+
+### Run
+
+| Item | Value |
+|---|---|
+| Runner, stored outside the repository | `C2_2_3_B_CORRECTION_WINDOWS_VERIFICATION_SAFE_RUNNER_REV6.ps1` |
+| Runner SHA-256 | `58BCD111D9FA7609BBF20665551780E82E47BCDF8EF3233B461660DE2248AEFF` |
+| Run ID | `7c791daf8306` |
+| Time | 23 December 2026, 18:53:51 to 19:05:41 IST |
+| Result | 82 checks passed, 0 failed, exit code 0 |
+| Log, stored outside the repository | `C2_2_3_B_CORRECTION_WINDOWS_VERIFICATION_RUN_20261223_185351_7c791daf8306.log` |
+| Log SHA-256 | `C52BAA6A3F27A736C1C81A826E1D4BC3CB1F9785CDB12EFE84699F5A8D2994A8` |
+| Environment | Windows 11 build 10.0.26300, Windows PowerShell 5.1.26100.10248, Python 3.12.10 64-bit, pytest 9.2.0, Telethon 1.45.0, not administrator |
+
+### Results
+
+| Check | Result |
+|---|---|
+| Runner checks | 82 of 82 passed, exit code 0 |
+| Focused C2.2.3-B tests | 220 of 220 passed |
+| Full suite | 1092 of 1092 passed, none skipped |
+| Other focused groups, three smoke checks and the secret scan | Passed |
+| Monitored opens of the real `.env`, DPAPI and session files | 0 |
+| 14 implementation files, 5 protected baselines and Git state | Unchanged |
+
+Linux implementation testing came first and is separate: 220 of 220 focused tests, and 1089 of 1092 in the full suite with 3 Linux-only failures. It is not Windows evidence.
+
+### Limitations of the F-12 closure
+
+1. **The setting is 0 but counts as true during a health check.** `flood_sleep_threshold` is numerically zero but truthy while a check runs. Callers must compare it numerically and must not test its truthiness.
+2. **Overlapping checks through a Telethon client and its `takeout()` wrapper are not supported.**
+3. **Concurrency support is limited to tasks on the same event loop.** Multi-thread safety is not claimed.
+4. **Real Telegram login, logout and live network behavior were not tested.** REV6 did not monitor network traffic.
+5. **The GUI smoke test ran in offline test mode,** because PySide6 was not installed. It did not verify the visible window.
+6. **Runner documentation mismatch:** the REV6 synopsis still names only F-1, F-2 and F-3 and omits F-12. This is a traceability mismatch in the runner's description, not a failed verification check. The runner checked the hashes and test counts of the F-12 correction.
+7. **The credential and session monitoring covers only Python processes that loaded the audit hook.** `.env` and session files were compared by size and modified time, not by reading their contents.
+
+### Still open
+
+- Findings **F-4, F-5 and F-6 remain open.**
+- The `_UNCLOSED` thread-safety observation **remains open and unverified.** Closing F-12 does not close it.
+- C2.2.3-B is **not integrated** into the application, and C2.2.3-C is **not authorized and not started.**
+- This closure is not production validation.
