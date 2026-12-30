@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import requests
+import sys
 from pathlib import Path
 from telethon import TelegramClient
 from telethon.sessions import StringSession
@@ -166,4 +167,7 @@ async def main():
 
 
 if __name__ == "__main__":
+    # Redirected output on Windows can be cp1252, which has no emoji: escape what it cannot store.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     asyncio.run(main())
