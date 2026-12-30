@@ -1,0 +1,122 @@
+"""Everything here runs in temporary folders. The real data folder is never used."""
+
+import os
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+sys.dont_write_bytecode = True
+
+from udemy_app.services.discovery import FoundLink, Method, Source, SourceMessage, record_message  # noqa: E402
+from udemy_app.services.queue import JobQueue  # noqa: E402
+from udemy_app.storage.database import Database  # noqa: E402
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += timedelta(seconds=seconds)
+
+
+@pytest.fixture(autouse=True)
+def isolated_folders(tmp_path, monkeypatch):
+    """Even a mistake in a test cannot reach the real user folders."""
+    home = tmp_path / "home"
+    home.mkdir()
+    for name in ("HOME", "USERPROFILE", "LOCALAPPDATA", "XDG_DATA_HOME"):
+        monkeypatch.setenv(name, str(home))
+    monkeypatch.delenv("UDEMY_TELEGRAM_DATA_DIR", raising=False)
+
+
+@pytest.fixture
+def clock():
+    return FakeClock()
+
+
+@pytest.fixture
+def path(tmp_path):
+    return tmp_path / "data.sqlite3"
+
+
+@pytest.fixture
+def database(path, clock):
+    with Database.initialize(path, clock=clock) as opened:
+        yield opened
+
+
+@pytest.fixture
+def queue(database, clock):
+    return JobQueue(database, clock=clock)
+
+
+@pytest.fixture
+def add_links(database, clock):
+    def add(count=1, message_id=1, prefix="page"):
+        links = [
+            FoundLink(f"https://example.com/{prefix}{n}", Method.ENROLL_NOW, Source.TEXT, n) for n in range(count)
+        ]
+        return record_message(database, SourceMessage(-100, message_id), links, clock=clock)
+
+    return add
+
+
+@pytest.fixture
+def start_python():
+    """Start a separate Python process that can import the application."""
+    started = []
+
+    def start(*arguments, **options):
+        environment = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
+        environment.update(options.pop("env", {}))
+        process = subprocess.Popen(
+            [sys.executable, *map(str, arguments)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment, **options,
+        )
+        started.append(process)
+        return process
+
+    yield start
+    for process in started:
+        if process.poll() is None:
+            process.kill()
+        process.communicate()
+
+
+@pytest.fixture
+def run_together(start_python):
+    """Run the same worker in several processes that begin at the same moment. Returns their outputs."""
+    def run(number, *arguments):
+        workers = [start_python(*arguments, stdin=subprocess.PIPE) for _ in range(number)]
+        for worker in workers:
+            assert worker.stdout.readline().strip() == b"ready"
+        for worker in workers:
+            worker.stdin.write(b"go\n")
+            worker.stdin.flush()
+        outputs = []
+        for worker in workers:
+            output, errors = worker.communicate(timeout=120)
+            assert worker.returncode == 0, errors
+            outputs.append(output)
+        return outputs
+
+    return run
+
+
+@pytest.fixture
+def run_python(start_python):
+    def run(*arguments, **options):
+        process = start_python(*arguments, **options)
+        output, errors = process.communicate(timeout=60)
+        return process.returncode, output, errors
+
+    return run
