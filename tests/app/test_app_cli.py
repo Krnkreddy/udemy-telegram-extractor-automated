@@ -30,10 +30,10 @@ def run(tmp_path, run_python):
 
 def test_all_commands(run, tmp_path):
     code, output, _ = run("init")
-    assert code == 0 and "Schema version: 1" in output
+    assert code == 0 and "Schema version: 2" in output
     assert {p.name for p in (tmp_path / "data").iterdir()} >= {"udemy_telegram.sqlite3", "backups", "logs", "exports"}
     code, output, _ = run("status")
-    assert code == 0 and "Schema version: 1" in output and "links: 0" in output
+    assert code == 0 and "Schema version: 2" in output and "links: 0" in output
     code, output, _ = run("queue")
     assert code == 0 and [line.split(":")[0] for line in output.splitlines()] == [
         "discovered", "queued", "processing", "opened", "completed", "failed", "retry_pending", "skipped",

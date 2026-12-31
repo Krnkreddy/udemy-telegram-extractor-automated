@@ -192,4 +192,63 @@ _INITIAL = Migration(1, "initial schema", (
     """,
 ))
 
-MIGRATIONS: tuple[Migration, ...] = (_INITIAL,)
+_COLLECTION = Migration(2, "telegram collection", (
+    """
+    CREATE TABLE channel_progress (
+        channel_id INTEGER PRIMARY KEY REFERENCES channels (id),
+        first_message_id INTEGER NOT NULL CHECK (first_message_id > 0),
+        last_message_id INTEGER NOT NULL CHECK (last_message_id >= first_message_id - 1),
+        caught_up_at TEXT,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    # Going back would hide that messages were skipped.
+    """
+    CREATE TRIGGER channel_progress_never_goes_back BEFORE UPDATE ON channel_progress
+    WHEN NEW.last_message_id < OLD.last_message_id OR NEW.first_message_id > OLD.first_message_id
+    BEGIN SELECT RAISE(ABORT, 'progress cannot go back'); END
+    """,
+    """
+    CREATE TABLE collection_results (
+        run_id INTEGER NOT NULL REFERENCES runs (id),
+        channel_id INTEGER NOT NULL REFERENCES channels (id),
+        after_message_id INTEGER NOT NULL CHECK (after_message_id >= 0),
+        through_message_id INTEGER NOT NULL CHECK (through_message_id >= after_message_id),
+        messages_read INTEGER NOT NULL DEFAULT 0 CHECK (messages_read >= 0),
+        links_ignored INTEGER NOT NULL DEFAULT 0 CHECK (links_ignored >= 0),
+        new_links INTEGER NOT NULL DEFAULT 0 CHECK (new_links >= 0),
+        new_discoveries INTEGER NOT NULL DEFAULT 0 CHECK (new_discoveries >= 0),
+        outcome TEXT CHECK (outcome IN ('caught_up', 'limit_reached', 'stopped', 'rate_limited', 'failed')),
+        reason TEXT,
+        PRIMARY KEY (run_id, channel_id)
+    )
+    """,
+    """
+    CREATE TABLE message_issues (
+        id INTEGER PRIMARY KEY,
+        channel_id INTEGER NOT NULL REFERENCES channels (id),
+        telegram_message_id INTEGER NOT NULL CHECK (telegram_message_id > 0),
+        kind TEXT NOT NULL CHECK (kind IN ('rejected_address', 'button_without_address', 'unreadable_message')),
+        source TEXT NOT NULL CHECK (source IN ('message', 'text', 'hidden_link', 'button')),
+        position INTEGER NOT NULL CHECK (position >= 0),
+        reason TEXT NOT NULL,
+        run_id INTEGER REFERENCES runs (id),
+        recorded_at TEXT NOT NULL,
+        failure_count INTEGER NOT NULL DEFAULT 1 CHECK (failure_count > 0),
+        next_attempt_at TEXT,
+        resolved_at TEXT,
+        UNIQUE (channel_id, telegram_message_id, kind, source, position),
+        CHECK (next_attempt_at IS NULL OR (kind = 'unreadable_message' AND resolved_at IS NULL))
+    )
+    """,
+    "CREATE INDEX message_issues_due ON message_issues (next_attempt_at) WHERE next_attempt_at IS NOT NULL",
+    """
+    CREATE TABLE telegram_waits (
+        request TEXT PRIMARY KEY CHECK (request IN ('history', 'messages', 'resolve', 'sign_in')),
+        wait_until TEXT NOT NULL,
+        recorded_at TEXT NOT NULL
+    )
+    """,
+))
+
+MIGRATIONS: tuple[Migration, ...] = (_INITIAL, _COLLECTION)

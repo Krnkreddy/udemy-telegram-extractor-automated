@@ -29,6 +29,10 @@ class NotFound(AppError):
     """The requested record does not exist."""
 
 
+class AlreadyCollecting(AppError):
+    """Another process is collecting right now."""
+
+
 class DatabaseError(AppError):
     """Base of all database errors."""
 
