@@ -1,5 +1,6 @@
 """Save what was found in a Telegram message."""
 
+import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -61,6 +62,15 @@ def record_message(
     Recording the same message again changes nothing. A known link in another place adds a
     discovery, but no second job. Rejected addresses are reported and do not stop the others.
     """
+    now = to_text(clock())
+    with database.transaction() as connection:
+        return add_message(connection, message, found, run_id=run_id, now=now)
+
+
+def add_message(
+    connection: sqlite3.Connection, message: SourceMessage, found: Sequence[FoundLink], *, run_id: int | None, now: str
+) -> Recorded:
+    """The same inside a transaction of the caller, to save several messages together."""
     accepted, rejected = [], []
     for index, link in enumerate(found):
         try:
@@ -68,45 +78,43 @@ def record_message(
         except InvalidUrl as error:
             rejected.append((index, str(error)))
 
-    now = to_text(clock())
     new_links = new_discoveries = 0
-    with database.transaction() as connection:
-        channel = connection.execute(
-            "INSERT INTO channels (telegram_id, username, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)"
-            " ON CONFLICT (telegram_id) DO UPDATE SET"
-            " username = coalesce(excluded.username, username), title = coalesce(excluded.title, title),"
-            " updated_at = excluded.updated_at RETURNING id",
-            (message.channel_id, message.channel_username, message.channel_title, now, now),
+    channel = connection.execute(
+        "INSERT INTO channels (telegram_id, username, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)"
+        " ON CONFLICT (telegram_id) DO UPDATE SET"
+        " username = coalesce(excluded.username, username), title = coalesce(excluded.title, title),"
+        " updated_at = excluded.updated_at RETURNING id",
+        (message.channel_id, message.channel_username, message.channel_title, now, now),
+    ).fetchone()[0]
+    message_id = connection.execute(
+        "INSERT INTO messages (channel_id, telegram_message_id, posted_at, edited_at, recorded_at)"
+        " VALUES (?, ?, ?, ?, ?) ON CONFLICT (channel_id, telegram_message_id) DO UPDATE SET"
+        " posted_at = coalesce(posted_at, excluded.posted_at),"
+        " edited_at = coalesce(excluded.edited_at, edited_at) RETURNING id",
+        (channel, message.message_id, _text(message.posted_at), _text(message.edited_at), now),
+    ).fetchone()[0]
+    for link, url in accepted:
+        created = connection.execute(
+            "INSERT INTO links (method, normalized_url, first_discovered_at) VALUES (?, ?, ?)"
+            " ON CONFLICT (method, normalized_url) DO NOTHING",
+            (link.method, url, now),
+        ).rowcount
+        link_id = connection.execute(
+            "SELECT id FROM links WHERE method = ? AND normalized_url = ?", (link.method, url)
         ).fetchone()[0]
-        message_id = connection.execute(
-            "INSERT INTO messages (channel_id, telegram_message_id, posted_at, edited_at, recorded_at)"
-            " VALUES (?, ?, ?, ?, ?) ON CONFLICT (channel_id, telegram_message_id) DO UPDATE SET"
-            " posted_at = coalesce(posted_at, excluded.posted_at),"
-            " edited_at = coalesce(excluded.edited_at, edited_at) RETURNING id",
-            (channel, message.message_id, _text(message.posted_at), _text(message.edited_at), now),
-        ).fetchone()[0]
-        for link, url in accepted:
-            created = connection.execute(
-                "INSERT INTO links (method, normalized_url, first_discovered_at) VALUES (?, ?, ?)"
-                " ON CONFLICT (method, normalized_url) DO NOTHING",
-                (link.method, url, now),
-            ).rowcount
-            link_id = connection.execute(
-                "SELECT id FROM links WHERE method = ? AND normalized_url = ?", (link.method, url)
-            ).fetchone()[0]
-            if created:
-                new_links += 1
-                connection.execute(
-                    "INSERT INTO jobs (link_id, status, created_at, updated_at) VALUES (?, 'discovered', ?, ?)",
-                    (link_id, now, now),
-                )
-            new_discoveries += connection.execute(
-                "INSERT INTO discoveries"
-                " (link_id, message_id, original_url, source, position, run_id, discovered_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)"
-                " ON CONFLICT (message_id, link_id, source, position, original_url) DO NOTHING",
-                (link_id, message_id, link.url, link.source, link.position, run_id, now),
-            ).rowcount
+        if created:
+            new_links += 1
+            connection.execute(
+                "INSERT INTO jobs (link_id, status, created_at, updated_at) VALUES (?, 'discovered', ?, ?)",
+                (link_id, now, now),
+            )
+        new_discoveries += connection.execute(
+            "INSERT INTO discoveries"
+            " (link_id, message_id, original_url, source, position, run_id, discovered_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT (message_id, link_id, source, position, original_url) DO NOTHING",
+            (link_id, message_id, link.url, link.source, link.position, run_id, now),
+        ).rowcount
     return Recorded(new_links, new_discoveries, tuple(rejected))
 
 

@@ -5,14 +5,25 @@ import sys
 import time
 from pathlib import Path
 
+from fake_telegram import NOW, example_telegram
+from udemy_app.clock import utc_now
+from udemy_app.domain.telegram import Message, Page
+from udemy_app.locking import only_one
+from udemy_app.services import collector
+from udemy_app.services.collection import save_page
 from udemy_app.services.discovery import FoundLink, Method, Source, SourceMessage, record_message
 from udemy_app.services.queue import JobQueue, Proof, VerifiedLink
 from udemy_app.storage.database import Database
+from udemy_app.storage.migrations import MIGRATIONS
 
 LINKS = [
     FoundLink("https://example.com/one", Method.ENROLL_NOW, Source.TEXT, 0),
     FoundLink("https://example.com/two", Method.COURSEFOLDER, Source.BUTTON, 0),
 ]
+PAGE = Page(
+    (Message(11, "https://coursefolder.net/one"), Message(12, "https://user@coursefolder.net/x"), Message(13, "Hi")),
+    empty_ids=(14,), after=10,
+)
 RESULTS = [
     VerifiedLink("https://www.udemy.com/course/one/?couponCode=A", Proof.PAGE_LINK),
     VerifiedLink("https://www.udemy.com/course/two/?couponCode=B", Proof.PAGE_LINK),
@@ -43,6 +54,17 @@ def main(mode: str, path: Path, argument: str) -> None:
         wait_for_start()
         Database.initialize(path).close()
         return
+    if mode == "hold-lock":
+        with only_one(path):
+            print("locked", flush=True)
+            sys.stdin.readline()
+        return
+    if mode == "migrate":
+        with Database._connect(path, "rw", 30) as database:
+            exit_at(database, int(argument))
+            for migration in MIGRATIONS:
+                database._apply(migration, utc_now, MIGRATIONS)
+        return
     with Database.open(path, busy_seconds=30) as database:
         queue = JobQueue(database)
         if mode == "claim-all":  # print every job this worker got, until nothing is left
@@ -56,6 +78,13 @@ def main(mode: str, path: Path, argument: str) -> None:
         elif mode == "record":
             exit_at(database, int(argument))
             record_message(database, SourceMessage(-100, 1), LINKS)
+        elif mode == "collect":
+            collector.PAGE_SIZE = 3
+            exit_at(database, int(argument))
+            collector.collect(database, example_telegram(), clock=lambda: NOW, sleep=lambda _seconds: None)
+        elif mode == "page":
+            exit_at(database, int(argument))
+            save_page(database, -100, PAGE, run_id=1)
         elif mode == "complete":
             claim = queue.claim_next("worker")
             queue.mark_opened(claim, final_url="https://example.com/list")

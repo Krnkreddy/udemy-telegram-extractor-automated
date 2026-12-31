@@ -96,19 +96,7 @@ def test_error_during_discovery_saves_nothing(database, clock):
     assert [count(database, t) for t in ("channels", "messages", "links", "discoveries", "jobs")] == [0] * 5
 
 
-def crash_at_every_statement(run_python, mode, path, prepare, check):
-    """Repeat an operation in new processes that die before statement 1, 2, 3, ... until one finishes."""
-    for number in range(1, 60):
-        prepare()
-        code, _output, errors = run_python(WORKER, mode, path, number)
-        assert code in (0, 9), errors
-        check(finished=code == 0)
-        if code == 0:
-            return number - 1
-    raise AssertionError("the operation never finished")
-
-
-def test_crash_at_any_moment_never_leaves_a_partial_discovery(tmp_path, run_python):
+def test_crash_at_any_moment_never_leaves_a_partial_discovery(tmp_path, crash_at_every_statement):
     path = tmp_path / "crash.sqlite3"
     names = ("channels", "messages", "links", "discoveries", "jobs")
 
@@ -120,7 +108,7 @@ def test_crash_at_any_moment_never_leaves_a_partial_discovery(tmp_path, run_pyth
             assert [count(database, t) for t in names] == ([1, 1, 2, 2, 2] if finished else [0] * 5)
             assert database.problems() == []
 
-    assert crash_at_every_statement(run_python, "record", path, prepare, check) >= 10
+    assert crash_at_every_statement("record", path, prepare, check) >= 10
 
 
 # Claims
@@ -409,7 +397,7 @@ def test_result_of_an_unfinished_job_is_not_locked(database, queue, claim):
     assert count(database, "job_results") == 0
 
 
-def test_crash_at_any_moment_never_completes_without_the_result(tmp_path, run_python):
+def test_crash_at_any_moment_never_completes_without_the_result(tmp_path, crash_at_every_statement):
     path = tmp_path / "crash.sqlite3"
 
     def prepare():
@@ -428,7 +416,7 @@ def test_crash_at_any_moment_never_completes_without_the_result(tmp_path, run_py
             assert state == (("completed", 2, 2) if finished else ("opened", 0, 0))
             assert database.problems() == []
 
-    assert crash_at_every_statement(run_python, "complete", path, prepare, check) >= 10
+    assert crash_at_every_statement("complete", path, prepare, check) >= 10
 
 
 # Settings and runs

@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+WORKER = Path(__file__).with_name("app_worker.py")
 sys.path.insert(0, str(ROOT / "src"))
 sys.dont_write_bytecode = True
 
@@ -118,5 +119,21 @@ def run_python(start_python):
         process = start_python(*arguments, **options)
         output, errors = process.communicate(timeout=60)
         return process.returncode, output, errors
+
+    return run
+
+
+@pytest.fixture
+def crash_at_every_statement(run_python):
+    """Repeat an operation in new processes that die before statement 1, 2, 3, ... until one finishes."""
+    def run(mode, path, prepare, check):
+        for number in range(1, 60):
+            prepare()
+            code, _output, errors = run_python(WORKER, mode, path, number)
+            assert code in (0, 9), errors
+            check(finished=code == 0)
+            if code == 0:
+                return number - 1
+        raise AssertionError("the operation never finished")
 
     return run

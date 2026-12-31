@@ -33,3 +33,12 @@ def finish_run(database: Database, run_id: int, outcome: RunOutcome, *, clock: C
         ).rowcount
         if not changed:
             raise NotFound("There is no open run with this number.")
+
+
+def fail_open_runs(database: Database, kind: RunKind, *, clock: Clock = utc_now) -> int:
+    """Close the runs that a crash left open. Only for a caller that knows that no such run is active."""
+    with database.transaction() as connection:
+        return connection.execute(
+            "UPDATE runs SET finished_at = ?, outcome = ? WHERE kind = ? AND finished_at IS NULL",
+            (to_text(clock()), RunOutcome.FAILED, kind),
+        ).rowcount

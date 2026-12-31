@@ -1,0 +1,109 @@
+"""
+What the collector needs from Telegram, and how it can fail.
+
+Nothing here depends on Telethon, so the collector can be tested with a simulated Telegram.
+A gateway sends one request at a time, never waits by itself and never repeats a request:
+the collector decides that.
+
+Complete answers
+----------------
+The collector moves its reading position to the newest entry of a page and never looks back. It
+cannot see that an entry is missing, because gaps between the numbers are normal. So a gateway
+must follow these rules:
+
+* Every entry of Telegram's answer appears in exactly one group of the ``Page``: a message that was
+  read in ``messages`` (also without text), a deleted one in ``empty_ids``, and one that exists but
+  is not accessible or could not be converted in ``unreadable_ids``.
+* A number may be left out only if Telegram's own complete answer does not contain it.
+* An answer that is cut off, cancelled, late or uncertain in any other way is never returned as a
+  page, not even in part. The gateway raises ``IncompleteAnswer`` or ``ConnectionLost``.
+
+The simulated Telegram of the tests cannot prove that the real one behaves like this. The real
+gateway must therefore pass its own acceptance test with real Telethon objects before it is used:
+several pages in a row, gaps in the numbers, deleted messages, pages of only deleted messages,
+partial answers, and an interruption during each kind of request.
+"""
+
+from collections.abc import Sequence
+from datetime import datetime
+from typing import Protocol
+
+from udemy_app.domain.telegram import Channel, Page
+from udemy_app.errors import AppError
+
+
+class Gateway(Protocol):
+    def find_channel(self, channel: Channel) -> Channel:
+        """What Telegram knows now about a saved channel."""
+
+    def newest_page(self, channel: Channel, limit: int) -> Page:
+        """
+        The newest entries of the channel, without leaving one out in between.
+
+        ``after`` is exactly the number before the oldest entry of the page. A channel without any
+        entry gives an empty page with ``after`` = None.
+        """
+
+    def next_page(self, channel: Channel, after: int, limit: int) -> Page:
+        """
+        The oldest entries that follow ``after``, without leaving one out. ``Page.after`` is ``after``.
+
+        Not the newest ones: if there are more than ``limit``, the page ends early and the next
+        request continues there. An empty page means that nothing follows.
+        """
+
+    def last_id_before(self, channel: Channel, moment: datetime) -> int:
+        """The number of the last message that was posted before a time, or 0."""
+
+    def messages(self, channel: Channel, ids: Sequence[int]) -> Page:
+        """Exactly these messages, each in one of the three groups, with ``after`` = None."""
+
+
+class GatewayError(AppError):
+    """Base of all errors of a gateway. ``reason`` is saved, so it never contains private data."""
+
+    reason = "telegram_error"
+
+
+class ConnectionLost(GatewayError):
+    """No connection, or no answer in time. Trying again can help."""
+
+    reason = "connection_lost"
+
+
+class IncompleteAnswer(GatewayError):
+    """Telegram answered, but it is not certain that nothing is missing. Trying again can help."""
+
+    reason = "incomplete_answer"
+
+
+class RateLimited(GatewayError):
+    """Telegram asks the program to wait."""
+
+    reason = "rate_limited"
+
+    def __init__(self, seconds: int) -> None:
+        super().__init__(f"Telegram asks to wait for {seconds} seconds.")
+        self.seconds = seconds
+
+
+class ChannelUnavailable(GatewayError):
+    """The channel is private, was removed or changed its name. Other channels are not affected."""
+
+    reason = "channel_unavailable"
+
+
+class AccessDenied(GatewayError):
+    """No request can succeed until the user does something."""
+
+
+class NotSignedIn(AccessDenied):
+    reason = "not_signed_in"
+
+
+class AccountLimited(AccessDenied):
+    reason = "account_limited"
+
+
+class ApiIdRefused(AccessDenied):
+    reason = "api_id_refused"
