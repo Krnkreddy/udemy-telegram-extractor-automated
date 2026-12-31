@@ -111,12 +111,21 @@ def initialize_safely(
 
 
 def _publish(unfinished: Path, final: Path) -> None:
-    """Give the file its final name. A hard link fails if the name was taken meanwhile; a rename may not."""
+    """Give the file its final name, only if nobody has taken that name, not even a moment before."""
     try:
-        os.link(unfinished, final)
+        try:
+            os.link(unfinished, final)  # fails if the name is taken
+        except FileExistsError:
+            raise
+        except OSError:  # a disk without hard links
+            if os.name == "nt":
+                os.rename(unfinished, final)  # on Windows this also fails if the name is taken
+            else:  # here a rename replaces an existing file, so take the name first
+                os.close(os.open(final, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+                try:
+                    os.replace(unfinished, final)  # replaces only the empty file made above
+                except OSError:
+                    final.unlink(missing_ok=True)
+                    raise
     except FileExistsError:
         raise BackupError("A backup with this name already exists. It was not changed.") from None
-    except OSError:  # a disk without hard links
-        if final.exists():
-            raise BackupError("A backup with this name already exists. It was not changed.") from None
-        os.rename(unfinished, final)

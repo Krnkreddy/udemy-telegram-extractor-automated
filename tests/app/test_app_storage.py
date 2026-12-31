@@ -1,6 +1,10 @@
 """The database file: creation, migrations, refusals and backups."""
 
+import errno
+import os
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
@@ -226,6 +230,98 @@ def test_existing_backup_is_never_replaced(database, tmp_path, clock, monkeypatc
     monkeypatch.undo()
     assert first.read_bytes() == before
     assert not list(tmp_path.glob("unfinished-*"))
+
+
+def without_hard_links(*_arguments, **_options):
+    raise OSError(errno.EOPNOTSUPP, "this disk has no hard links")
+
+
+def test_existing_backup_is_never_replaced_without_hard_links(database, tmp_path, add_links, clock, monkeypatch):
+    folder = tmp_path / "backups"
+    monkeypatch.setattr(os, "link", without_hard_links)
+    first = create_backup(database, folder, clock=clock).path
+    before = first.read_bytes()
+    assert validate_backup(first).counts["links"] == 0
+    add_links(3)
+    monkeypatch.setattr(Path, "exists", lambda _self: False)  # the name is taken only after the first check
+    with pytest.raises(BackupError, match="already exists"):
+        create_backup(database, folder, clock=clock)
+    monkeypatch.undo()
+    assert first.read_bytes() == before
+    assert list(folder.iterdir()) == [first]
+
+
+def test_backup_finished_just_before_the_rename_is_not_replaced(database, tmp_path, add_links, clock, monkeypatch):
+    """Another backup with the same name is started at the last moment, after all checks of the first one."""
+    folder = tmp_path / "backups"
+    finished, refused = [], []
+
+    def back_up():
+        try:
+            path = create_backup(database, folder, clock=clock).path
+            finished.append((path, path.read_bytes()))
+        except BackupError as error:
+            refused.append(str(error))
+
+    def interrupted(move):
+        def run(source, target):
+            if not started:
+                started.append(True)
+                add_links(3)
+                back_up()
+            return move(source, target)
+
+        return run
+
+    started = []
+    monkeypatch.setattr(os, "link", without_hard_links)
+    monkeypatch.setattr(os, "rename", interrupted(os.rename))
+    monkeypatch.setattr(os, "replace", interrupted(os.replace))
+    back_up()
+    monkeypatch.undo()
+    assert started and len(finished) == 1
+    assert refused == ["A backup with this name already exists. It was not changed."]
+    path, content = finished[0]
+    assert path.read_bytes() == content
+    validate_backup(path)
+    assert list(folder.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("hard_links", [True, False])
+def test_only_one_of_many_simultaneous_backups_gets_the_name(tmp_path, monkeypatch, hard_links):
+    if not hard_links:
+        monkeypatch.setattr(os, "link", without_hard_links)
+    for attempt in range(25):
+        folder = tmp_path / f"{hard_links}-{attempt}"
+        folder.mkdir()
+        final = folder / "backup.sqlite3"
+        start = threading.Barrier(8)
+
+        def publish(number, folder=folder, final=final, start=start):
+            unfinished = folder / f"unfinished-{number}.tmp"
+            unfinished.write_bytes(b"%d" % number * 1000)
+            start.wait(30)
+            try:
+                backup_module._publish(unfinished, final)
+            except BackupError:
+                return None
+            return b"%d" % number * 1000
+
+        with ThreadPoolExecutor(8) as pool:
+            winners = [content for content in pool.map(publish, range(8)) if content]
+        assert winners == [final.read_bytes()]
+
+
+def test_failed_move_leaves_no_file_with_the_final_name(database, tmp_path, clock, monkeypatch):
+    def fail(*_arguments):
+        raise PermissionError("not allowed")
+
+    monkeypatch.setattr(os, "link", without_hard_links)
+    monkeypatch.setattr(os, "rename", fail)
+    monkeypatch.setattr(os, "replace", fail)
+    with pytest.raises(BackupError, match="could not be written"):
+        create_backup(database, tmp_path / "backups", clock=clock)
+    assert list((tmp_path / "backups").iterdir()) == []
 
 
 def test_backup_that_fails_its_check_is_not_kept(database, tmp_path, monkeypatch):
