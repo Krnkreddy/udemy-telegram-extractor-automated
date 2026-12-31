@@ -5,6 +5,7 @@ Each channel has a reading position: everything up to it was read and saved. A p
 position are saved in one transaction, so the position never passes a link that was not saved.
 """
 
+import json
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -46,6 +47,24 @@ class SavedPage:
     new_discoveries: int
 
 
+def first_attempt(database: Database, channel_id: int, *, clock: Clock = utc_now) -> datetime:
+    """
+    When the first collection of a channel was tried for the first time.
+
+    The time is kept until the start of the history is set. A later attempt therefore begins at the
+    same message, and a failure in between loses nothing.
+    """
+    now = clock()
+    key = _first_attempt_key(channel_id)
+    with database.transaction() as connection:
+        connection.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING",
+            (key, json.dumps(to_text(now)), to_text(now)),
+        )
+        saved = connection.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()[0]
+    return min(datetime.fromisoformat(json.loads(saved)), now)  # the clock can have been wrong
+
+
 def start_reading(database: Database, channel_id: int, first_message_id: int, *, clock: Clock = utc_now) -> int:
     """Set where the history of a channel starts, unless it is set already. Returns the reading position."""
     with database.transaction() as connection:
@@ -55,6 +74,7 @@ def start_reading(database: Database, channel_id: int, first_message_id: int, *,
             " VALUES (?, ?, ?, ?) ON CONFLICT (channel_id) DO NOTHING",
             (channel, first_message_id, first_message_id - 1, to_text(clock())),
         )
+        connection.execute("DELETE FROM settings WHERE key = ?", (_first_attempt_key(channel_id),))
         return _progress(connection, channel)["last_message_id"]
 
 
@@ -177,6 +197,10 @@ def waiting_until(database: Database, request: Request, *, clock: Clock = utc_no
         "SELECT wait_until FROM telegram_waits WHERE request = ? AND wait_until > ?", (request, to_text(clock()))
     )
     return datetime.fromisoformat(rows[0][0]) if rows else None
+
+
+def _first_attempt_key(channel_id: int) -> str:
+    return f"first_collection_attempt:{channel_id}"
 
 
 def _channel(connection: sqlite3.Connection, telegram_id: int) -> int:

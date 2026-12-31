@@ -1,4 +1,8 @@
-"""Settings kept in the database. Only the names below exist, so a secret cannot be stored here."""
+"""
+Settings kept in the database. Only the names below exist, so a secret cannot be stored here.
+
+``collection`` keeps the time of an unfinished first collection in the same table.
+"""
 
 import json
 

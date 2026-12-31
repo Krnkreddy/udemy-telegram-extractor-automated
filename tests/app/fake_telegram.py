@@ -64,8 +64,8 @@ class FakeTelegram:
 
     def last_id_before(self, channel, moment):
         self._request("last_id_before", channel.telegram_id, moment)
-        entries = self.history[channel.telegram_id].values()
-        return max((e.id for e in entries if isinstance(e, Message) and e.posted_at < moment), default=0)
+        entries = [e for e in self.history[channel.telegram_id].values() if isinstance(e, Message) and e.posted_at]
+        return max((e.id for e in entries if e.posted_at < moment), default=0)
 
     def messages(self, channel, ids):
         self._request("messages", channel.telegram_id, *ids)

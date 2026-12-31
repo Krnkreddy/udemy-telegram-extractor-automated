@@ -17,11 +17,14 @@ must follow these rules:
 * A number may be left out only if Telegram's own complete answer does not contain it.
 * An answer that is cut off, cancelled, late or uncertain in any other way is never returned as a
   page, not even in part. The gateway raises ``IncompleteAnswer`` or ``ConnectionLost``.
+* The start of the first collection decides which messages are never read. ``last_id_before`` follows
+  the same rules: when in doubt it raises ``IncompleteAnswer``. The collector asks for the message
+  itself and checks its time, but it has to believe that time.
 
 The simulated Telegram of the tests cannot prove that the real one behaves like this. The real
 gateway must therefore pass its own acceptance test with real Telethon objects before it is used:
 several pages in a row, gaps in the numbers, deleted messages, pages of only deleted messages,
-partial answers, and an interruption during each kind of request.
+partial answers, the start of the first collection, and an interruption during each kind of request.
 """
 
 from collections.abc import Sequence
@@ -53,7 +56,12 @@ class Gateway(Protocol):
         """
 
     def last_id_before(self, channel: Channel, moment: datetime) -> int:
-        """The number of the last message that was posted before a time, or 0."""
+        """
+        The number of the last message that was posted before a time, or 0 if there is none.
+
+        Only a message that ``messages`` can return with its time counts. Deleted and unreadable ones
+        are passed over: then the history starts a little earlier and nothing is lost.
+        """
 
     def messages(self, channel: Channel, ids: Sequence[int]) -> Page:
         """Exactly these messages, each in one of the three groups, with ``after`` = None."""

@@ -23,7 +23,8 @@ from udemy_app.services.collector import collect, first_moment
 from udemy_app.services.runs import RunKind, start_run
 from udemy_app.storage.database import Database
 from udemy_app.telegram.gateway import (
-    AccountLimited, ApiIdRefused, ChannelUnavailable, ConnectionLost, IncompleteAnswer, NotSignedIn, RateLimited,
+    AccessDenied, AccountLimited, ApiIdRefused, ChannelUnavailable, ConnectionLost, GatewayError, IncompleteAnswer,
+    NotSignedIn, RateLimited,
 )
 
 WORKER = Path(__file__).with_name("app_worker.py")
@@ -169,6 +170,114 @@ def test_channel_with_only_old_messages(database, run, channel, telegram):
     assert saved_messages(database) == [9]
 
 
+def old_and_new(count=9, old=3):
+    """The first ``old`` messages are older than the seven days."""
+    return [message(n, days=8 if n <= old else 1) for n in range(1, count + 1)]
+
+
+@pytest.mark.parametrize(("answer", "reason"), [
+    (4, "wrong_start"), (6, "wrong_start"), (9, "wrong_start"),  # these messages are not old enough
+    (0, "wrong_start"), (2, "wrong_start"),  # message 3 is older than the seven days, too
+    (500, "unverified_start"), (-1, "wrong_start"), (None, "wrong_start"), (True, "wrong_start"), ("3", "wrong_start"),
+])
+@pytest.mark.parametrize("size", [3, 100])
+def test_wrong_start_is_refused_before_anything_is_saved(
+    database, run, channel, telegram, clock, monkeypatch, answer, reason, size
+):
+    monkeypatch.setattr(collector, "PAGE_SIZE", size)
+    channel(*old_and_new())
+    with monkeypatch.context() as wrong:
+        wrong.setattr(telegram, "last_id_before", lambda _channel, _moment: answer)
+        for _ in range(2):
+            report = run()
+            assert (report.outcome, report.reason, outcomes(report)) == ("failed", reason, [(-1, "failed", reason)])
+            assert position(database) is None and list_channels(database)[0].caught_up_at is None
+            for table in ("channel_progress", "messages", "links", "jobs", "discoveries", "message_issues"):
+                assert values(database, f"SELECT count(*) FROM {table}") == [(0,)]
+    clock.advance(3 * 86400)  # the later attempt still begins at the same message
+    assert outcomes(run()) == CAUGHT_UP
+    assert saved_messages(database) == list(range(4, 10))
+    before = found(database)
+    assert outcomes(run()) == CAUGHT_UP and found(database) == before
+    assert values(database, "SELECT count(*) FROM jobs") == [(6,)]
+    assert values(database, "SELECT count(*) FROM settings") == [(0,)]
+
+
+@pytest.mark.parametrize(("page", "reason"), [
+    (Page(), "unverified_start"),
+    (Page(empty_ids=(3,)), "unverified_start"),
+    (Page(unreadable_ids=(3,)), "unverified_start"),
+    (Page((message(2, days=8),)), "unverified_start"),
+    (Page((message(3, days=8), message(2, days=8))), "unverified_start"),
+    (Page((message(3, days=8),), after=2), "unverified_start"),
+    (Page((replace(message(3), posted_at=None),)), "unverified_start"),
+    (Page((replace(message(3), posted_at=datetime(2025, 1, 1)),)), "unverified_start"),  # no time zone
+    (Page((message(3, days=7),)), "wrong_start"),  # exactly seven days belong to the collection
+])
+def test_start_needs_a_message_that_is_old_enough(database, run, channel, telegram, monkeypatch, page, reason):
+    channel(*old_and_new())
+    monkeypatch.setattr(telegram, "messages", lambda _channel, _ids: page)
+    assert outcomes(run()) == [(-1, "failed", reason)]
+    assert position(database) is None and saved_messages(database) == []
+
+
+@pytest.mark.parametrize("newest", [
+    Page(),  # message 3 exists, so the channel is not empty
+    Page((message(1, days=9), message(2, days=8)), after=0),
+    Page((message(3), message(4), message(5)), after=2),
+    Page((message(4, days=8), message(5), message(6)), after=3),
+])
+def test_newest_page_that_contradicts_the_start_is_refused(database, run, channel, telegram, monkeypatch, newest):
+    channel(*old_and_new())
+    monkeypatch.setattr(telegram, "newest_page", lambda _channel, _limit: newest)
+    assert outcomes(run()) == [(-1, "failed", "wrong_start")]
+    assert position(database) is None and saved_messages(database) == []
+
+
+def test_right_start(database, run, channel, telegram):
+    """Numbers with gaps, and deleted, unreadable and undated messages around the start."""
+    channel(
+        message(10, days=9), message(40, days=8), message(90, days=7), message(300), message(301), message(302),
+        replace(message(95), posted_at=None), n50=DELETED, n60=UNREADABLE,
+    )
+    assert outcomes(run()) == CAUGHT_UP
+    assert saved_messages(database) == [90, 95, 300, 301, 302]
+    assert values(database, "SELECT first_message_id, last_message_id FROM channel_progress") == [(41, 302)]
+    assert telegram.names()[:4] == ["find_channel", "last_id_before", "messages", "newest_page"]
+
+
+@pytest.mark.parametrize("name", ["last_id_before", "messages", "newest_page", "next_page"])
+@pytest.mark.parametrize("error", [ConnectionLost, IncompleteAnswer, RuntimeError, KeyboardInterrupt, SystemExit])
+def test_failure_before_the_start_is_saved_loses_nothing(database, run, channel, telegram, clock, name, error):
+    channel(*old_and_new())
+
+    def before(request, _number):
+        if request == name:
+            raise error
+
+    telegram.before = before
+    if error is SystemExit:  # stands for a crash
+        with pytest.raises(SystemExit):
+            run()
+    else:
+        assert run().outcome != "completed"
+    assert position(database) is None and saved_messages(database) == []
+    telegram.before = None
+    clock.advance(20 * 86400)
+    assert outcomes(run()) == CAUGHT_UP
+    assert saved_messages(database) == list(range(4, 10))
+
+
+def test_first_attempt_with_a_clock_in_the_future_is_not_kept(database, run, channel, telegram, clock):
+    channel(*old_and_new())
+    clock.advance(3650 * 86400)
+    telegram.before = failing(RuntimeError(), name="last_id_before")
+    run()
+    clock.now = NOW
+    assert outcomes(run()) == CAUGHT_UP
+    assert saved_messages(database) == list(range(4, 10))
+
+
 # Pages
 
 @pytest.mark.parametrize("count", [1, 2, 3, 4, 6, 7, 20])
@@ -260,7 +369,7 @@ def test_wrong_answers_never_move_the_position(database, run, channel, telegram,
     channel(*(message(n) for n in range(1, 10)))
     monkeypatch.setattr(telegram, "next_page", lambda _channel, after, _limit: answer(after))
     assert outcomes(run()) == [(-1, "failed", reason)]
-    assert position(database) == 0 and saved_messages(database) == []
+    assert position(database) is None and saved_messages(database) == []
 
 
 M7, M8, M9 = (message(n) for n in (7, 8, 9))
@@ -290,7 +399,7 @@ def test_wrong_newest_page_is_refused_before_anything_is_saved(
     before = found(database)
     monkeypatch.setattr(telegram, "newest_page", lambda _channel, _limit: newest)
     report = run()
-    assert (report.outcome, outcomes(report)) == ("completed", [(-1, "failed", "wrong_page")])
+    assert (report.outcome, outcomes(report)) == ("failed", [(-1, "failed", "wrong_page")])
     assert found(database) == before and position(database) == known
     monkeypatch.undo()
     monkeypatch.setattr(collector, "PAGE_SIZE", 3)
@@ -338,7 +447,7 @@ def test_answer_that_stays_incomplete_ends_only_its_channel(database, run, chann
         "completed", [(-1, "failed", "incomplete_answer"), (-2, "caught_up", None)]
     )
     assert telegram.names().count(name) == 5 + (name == "newest_page")
-    assert position(database) == 0 and position(database, -2) == 2
+    assert position(database) is None and position(database, -2) == 2
     telegram.before = None
     run()
     assert saved_messages(database) == list(range(1, 10))
@@ -425,7 +534,7 @@ def test_short_connection_problems_are_repeated(database, run, channel, telegram
     assert pages == 4 + 2
 
 
-def test_lost_connection_ends_the_run_at_the_last_saved_page(database, run, channel, telegram, clock):
+def test_lost_connection_ends_the_channel_at_the_last_saved_page(database, run, channel, telegram, clock):
     add_channel(database, TWO, clock=clock)
     telegram.add(TWO, message(1))
     channel(*(message(n) for n in range(1, 10)))
@@ -440,7 +549,7 @@ def test_lost_connection_ends_the_run_at_the_last_saved_page(database, run, chan
     telegram.before = before
     report = run()
     assert (report.outcome, report.reason, outcomes(report)) == (
-        "failed", "connection_lost", [(-1, "failed", "connection_lost")]
+        "completed", None, [(-1, "failed", "connection_lost"), (-2, "caught_up", None)]
     )
     assert len(calls) == 1 + 5
     assert position(database) == 3 and saved_messages(database) == [1, 2, 3]
@@ -510,6 +619,109 @@ def test_unknown_error_shows_only_its_type(database, run, channel, telegram):
     report = run()
     assert (report.outcome, outcomes(report)) == ("failed", [(-1, "failed", "RuntimeError")])
     assert values(database, "SELECT outcome, reason FROM collection_results") == [("failed", "RuntimeError")]
+
+
+@pytest.mark.parametrize(("error", "reason", "requests"), [
+    (RuntimeError("private text"), "RuntimeError", 1),
+    (TimeoutError(), "TimeoutError", 1),
+    (ConnectionLost(), "connection_lost", 5),
+    (GatewayError("private text"), "telegram_error", 1),
+])
+@pytest.mark.parametrize("name", ["find_channel", "last_id_before", "newest_page", "next_page"])
+def test_channel_that_always_fails_does_not_stop_the_others(
+    database, run, channel, telegram, clock, name, error, reason, requests
+):
+    for number in (-2, -3):
+        add_channel(database, Channel(number), clock=clock)
+        telegram.add(Channel(number), *(message(n) for n in range(1, 6)), n6=UNREADABLE)
+    channel(*(message(n) for n in range(1, 10)))
+
+    def before(request, _number):
+        if request == name and telegram.requests[-1][1] == -1:
+            raise error
+
+    telegram.before = before
+    for number in range(1, 4):
+        telegram.requests.clear()
+        report = run()
+        assert (report.outcome, report.reason) == ("completed", None)
+        assert outcomes(report) == [(-1, "failed", reason), (-2, "caught_up", None), (-3, "caught_up", None)]
+        assert telegram.requests.count(next(r for r in telegram.requests if r[0] == name)) == requests
+        assert [r[1] for r in telegram.requests] == sorted((r[1] for r in telegram.requests), reverse=True)
+        assert position(database) is None and position(database, -2) == position(database, -3) == 5 + number
+        for other in (-2, -3):
+            telegram.history[other][6 + number] = message(6 + number)
+    assert values(database, "SELECT run_id, telegram_id, messages_read, outcome, reason FROM collection_results r"
+                            " JOIN channels c ON c.id = r.channel_id WHERE telegram_id > -3 ORDER BY 1, 2 DESC") == [
+        (1, -1, 0, "failed", reason), (1, -2, 6, "caught_up", None),
+        (2, -1, 0, "failed", reason), (2, -2, 1, "caught_up", None),
+        (3, -1, 0, "failed", reason), (3, -2, 1, "caught_up", None),
+    ]
+    telegram.before = None
+    assert run().outcome == "completed"
+    assert saved_messages(database) == list(range(1, 10))
+
+
+def test_failed_channel_keeps_what_was_saved_and_is_not_retried_in_the_same_run(
+    database, run, channel, telegram, clock
+):
+    add_channel(database, TWO, clock=clock)
+    channel(*(message(n) for n in range(2, 6)), n1=UNREADABLE)
+    telegram.add(TWO, *(message(n) for n in range(2, 6)), n1=UNREADABLE)
+    run()
+    clock.advance(RETRY_AFTER.total_seconds())
+    telegram.history[-1] |= {n: message(n) for n in range(6, 16)}
+
+    def before(name, _number):
+        if telegram.requests[-1] == ("next_page", -1, 8):
+            raise RuntimeError
+
+    telegram.before = before
+    telegram.requests.clear()
+    assert outcomes(run()) == [(-1, "failed", "RuntimeError"), (-2, "caught_up", None)]
+    assert position(database) == 8 and saved_messages(database) == list(range(2, 9))
+    assert [r for r in telegram.requests if r[0] == "messages"] == [("messages", -2, 1)]
+    telegram.before = None
+    assert run().outcome == "completed"
+    assert position(database) == 15 and saved_messages(database) == list(range(2, 16))
+    assert ("messages", -1, 1) in telegram.requests
+
+
+@pytest.mark.parametrize(("second", "reason"), [
+    (ConnectionLost(), "connection_lost"), (RuntimeError(), "all_channels_failed"),
+])
+def test_run_in_which_every_channel_fails_is_not_a_success(database, run, channel, telegram, clock, second, reason):
+    add_channel(database, TWO, clock=clock)
+    telegram.add(TWO)
+    channel()
+
+    def before(_name, _number):
+        raise ConnectionLost if telegram.requests[-1][1] == -1 else second
+
+    telegram.before = before
+    report = run()
+    assert (report.outcome, report.reason, len(report.channels)) == ("failed", reason, 2)
+    assert values(database, "SELECT outcome FROM runs") == [("failed",)]
+
+
+@pytest.mark.parametrize(("error", "outcome"), [
+    (NotSignedIn(), "failed"), (AccountLimited(), "failed"), (ApiIdRefused(), "failed"), (AccessDenied(), "failed"),
+    (RateLimited(61), "stopped"), (KeyboardInterrupt(), "stopped"), (DatabaseError("full"), "failed"),
+])
+@pytest.mark.parametrize("name", ["last_id_before", "newest_page", "next_page"])
+def test_problems_of_the_whole_run_still_end_it(database, run, channel, telegram, clock, name, error, outcome):
+    add_channel(database, TWO, clock=clock)
+    telegram.add(TWO, message(1))
+    channel(*(message(n) for n in range(1, 10)))
+    telegram.before = failing(error, name=name)
+    report = run()
+    assert (report.outcome, len(report.channels)) == (outcome, 1)
+    assert not any(request[1] == -2 for request in telegram.requests)
+    if isinstance(error, RateLimited):
+        assert waiting_until(database, Request.HISTORY, clock=clock) == report.wait_until
+    clock.advance(61)
+    assert run().outcome == "completed"
+    assert saved_messages(database) == list(range(1, 10)) and saved_messages(database, -2) == [1]
 
 
 @pytest.mark.parametrize("busy", [1, 2])
