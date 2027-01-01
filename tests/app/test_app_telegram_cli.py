@@ -18,6 +18,7 @@ from udemy_app.domain.telegram import Channel
 from udemy_app.errors import SessionFileError
 from udemy_app.locking import only_one
 from udemy_app.paths import AppPaths
+from udemy_app.services.channels import add_channel
 from udemy_app.services.sources import DEFAULT_SOURCES, find_source, list_sources
 from udemy_app.storage.database import Database
 from udemy_app.telegram.credentials import Credentials
@@ -203,6 +204,15 @@ def test_login_twice(signed_in):
     assert code == 1 and "logout first" in errors
 
 
+@pytest.mark.parametrize("command", [("login",), ("channels", "check"), ("channels", "find")])
+def test_interrupted_sign_in_is_not_used(signed_in, telegram, command):
+    signed_in.store.save_unfinished(signed_in.store.load().session)
+    code, output, errors = signed_in.run(*command)
+    assert code == 1 and "interrupted" in errors and "logout" in errors and output == ""
+    assert telegram.requests == [] and telegram.signed_in and signed_in.store.load().unfinished
+    assert signed_in.run("logout")[0] == 0 and not telegram.signed_in and not signed_in.store.exists()
+
+
 # logout
 
 def test_logout_without_a_sign_in(app, telegram):
@@ -306,6 +316,24 @@ def test_ended_session(signed_in, telegram):
     code, output, errors = signed_in.run("channels", "check")
     assert code == 1 and "Run logout, then login" in errors and "Not checked: 6" in output
     assert signed_in.store.exists() and signed_in.run("logout")[0] == 0 and not signed_in.store.exists()
+
+
+def test_channel_of_an_older_database_is_not_replaced_by_a_new_owner_of_its_name(signed_in, telegram):
+    """The names of both are old knowledge: one changed hands, and one channel has another name now."""
+    old = Channel(-1009999999999, "COURSEFOLDER", "Old channel")
+    renamed = NUMBERS["@Udemy4U"]
+    with signed_in.database() as database:
+        add_channel(database, old)
+        add_channel(database, Channel(renamed, "Udemy4U", "Old title"))
+    telegram.channels[renamed].username = "another_name"
+    telegram.join(telegram.channels[renamed])
+    code, output, _ = signed_in.run("channels", "check")
+    assert code == 1 and "@coursefolder: resolution error (this name belongs to another channel now)" in output
+    assert "@Udemy4U: accessible" in output and "main name now: @another_name" in output
+    assert "Accessible: 5 of 6" in output and NUMBERS["@coursefolder"] not in signed_in.store.load().access
+    with signed_in.database() as database:
+        assert find_source(database, "@coursefolder").channel is None
+        assert find_source(database, "@Udemy4U").channel.telegram_id == renamed
 
 
 def test_changed_name_is_shown(signed_in, telegram):

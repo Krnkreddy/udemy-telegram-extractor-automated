@@ -5,6 +5,9 @@ It holds the session of Telethon and the access values of the configured channel
 to one sign-in only, so they are useless without it and belong in the same file. Nothing of it is ever written
 without encryption: where Windows cannot encrypt, saving is refused.
 
+The session is saved just before Telegram is asked to sign the user in, marked as unfinished. If the program is
+killed in that moment, the session is still known and can be ended.
+
 DPAPI protects the file from other Windows users and on other computers. It does not protect it from programs
 that run as the same Windows user.
 """
@@ -33,6 +36,9 @@ _UNREADABLE = (
     "The saved sign-in cannot be decrypted. It is damaged, or it belongs to another Windows user or computer."
     " It was not changed. To remove it, run: logout --local-only"
 )
+INTERRUPTED = (
+    "An earlier sign-in was interrupted, and Telegram may have signed you in. Run logout first to end it, then login."
+)
 Result = TypeVar("Result")
 
 
@@ -49,6 +55,7 @@ class Protection(Protocol):
 class SavedSession:
     session: str = field(repr=False)  # the text of Telethon's StringSession
     access: Mapping[int, int] = field(default_factory=dict, repr=False)  # number of the channel: access value
+    unfinished: bool = False  # it is not known if Telegram signed the user in
 
 
 class SessionStore:
@@ -80,8 +87,17 @@ class SessionStore:
 
     def save(self, saved: SavedSession) -> None:
         """Replace the file completely or not at all. The new content is read back before that."""
+        self._replace(saved)
+
+    def save_unfinished(self, session: str) -> None:
+        """Call it before Telegram is asked to sign the user in. ``save`` or ``delete`` must follow."""
+        self._replace(SavedSession(session, unfinished=True))
+
+    def _replace(self, saved: SavedSession) -> None:
         self._prepare_folder()
         content = {"session": saved.session, "access": {str(number): value for number, value in saved.access.items()}}
+        if saved.unfinished:
+            content["unfinished"] = True
         unfinished = self._write(HEADER + self._protection.encrypt(json.dumps(content).encode()))
         try:
             written = self._file("read", unfinished.read_bytes)
@@ -169,11 +185,14 @@ def _unpack(data: bytes) -> SavedSession:
         content = json.loads(data)
         session = content["session"]
         access = {int(number): value for number, value in content["access"].items()}
+        unfinished = content.get("unfinished", False)
     except (ValueError, KeyError, TypeError, AttributeError):
         raise SessionUnreadable(_UNREADABLE) from None
     if not isinstance(session, str) or not session or any(type(value) is not int for value in access.values()):
         raise SessionUnreadable(_UNREADABLE)
-    return SavedSession(session, access)
+    if type(unfinished) is not bool:
+        raise SessionUnreadable(_UNREADABLE)
+    return SavedSession(session, access, unfinished)
 
 
 class Dpapi:

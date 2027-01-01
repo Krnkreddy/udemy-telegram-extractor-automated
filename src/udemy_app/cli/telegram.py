@@ -25,7 +25,7 @@ from udemy_app.services.sources import (
 from udemy_app.storage.database import Database
 from udemy_app.telegram.credentials import load_credentials
 from udemy_app.telegram.gateway import EXPLAINED, GatewayError, RateLimited
-from udemy_app.telegram.session_store import SavedSession, SessionStore
+from udemy_app.telegram.session_store import INTERRUPTED, SavedSession, SessionStore
 
 if TYPE_CHECKING:
     from udemy_app.telegram.channel_finder import ChannelFinder
@@ -275,6 +275,8 @@ def _signed_in(paths: AppPaths) -> Iterator[tuple[Database, "ChannelFinder", Sav
         saved = store.load()
         if saved is None:
             raise InvalidValue("You are not signed in. Run login first.")
+        if saved.unfinished:
+            raise InvalidValue(INTERRUPTED)
         credentials = load_credentials()
         client = _connect()(sign_in.open_session(saved), credentials.api_id, credentials.api_hash)
         access = dict(saved.access)

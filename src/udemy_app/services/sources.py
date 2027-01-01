@@ -165,10 +165,11 @@ def check_sources(
         if checked:
             sleep(PAUSE)
         try:
-            if source.username is None and source.channel is None:  # only the user can say which one it is
+            numbers = _known_numbers(database, source)
+            if len(numbers) > 1 or not (numbers or source.username):  # only the user can say which one it is
                 finding, moment = Finding(SourceStatus.RESOLUTION_ERROR, "not_linked"), clock()
             else:
-                finding = finder.find(source.username, source.channel.telegram_id if source.channel else None)
+                finding = finder.find(source.username, numbers[0] if numbers else None)
                 moment = clock()
                 finder.check_time(moment)
         except RateLimited as error:
@@ -197,6 +198,19 @@ def remember_wait(database: Database, seconds: int, *, clock: Clock = utc_now) -
     until = now + timedelta(seconds=seconds)
     save_wait(database, Request.RESOLVE, until, clock=lambda: now)
     return until
+
+
+def _known_numbers(database: Database, source: Source) -> list[int]:
+    """
+    The channel of the source, or the saved channels that have had its public name.
+
+    Names can change hands. So a channel that the database already knows by this name, for example from an older
+    version, must not be replaced by somebody else who has the name now.
+    """
+    if source.channel:
+        return [source.channel.telegram_id]
+    rows = database.query("SELECT telegram_id FROM channels WHERE username = ? COLLATE NOCASE", (source.username,))
+    return [row["telegram_id"] for row in rows]
 
 
 def _save_channel(connection: sqlite3.Connection, channel: Channel, now: str) -> int:

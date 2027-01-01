@@ -73,7 +73,9 @@ Whoever has the session can use your Telegram account.
 - Without DPAPI, for example on Linux, `login` refuses before it asks anything. Nothing is saved unencrypted.
 - If the sign-in cannot be saved, or an answer of Telegram gets lost, the program asks Telegram to end the new
   session again. If Telegram does not confirm that, the message tells you to end it under *Settings > Devices*.
-  After a power failure in this moment, look there too.
+- Just before Telegram is asked to sign you in, the session is saved in the same encrypted file, marked as
+  unfinished. If the program is killed in that moment, or its window is closed, the next command tells you to run
+  `logout`. It ends that session. An unfinished sign-in is never used for anything else.
 - `logout` deletes the file only if Telegram confirms the end, or says that the session does not exist any more.
   In all other cases the file stays, so that you can try again.
 - `logout --local-only` is for a file that cannot be used any more. The session itself stays active until you end
@@ -92,6 +94,9 @@ already joined. The program **never** joins one, asks for a membership or uses a
 1. by the number of the channel and the saved access value. This works after a change of the name
 2. by its exact public name. If the number is already known, the channel must have this number
 3. in your own list of chats, by number or exact public name. Other chats are neither shown nor saved
+
+Names can change hands. If the database already knows a channel by the name of a source, for example from an older
+version, only that channel is accepted. If it knows several, you choose one with `channels find --source NAME`.
 
 A title is never enough. To see if a channel can be read, the program asks for its newest message and throws the
 answer away.

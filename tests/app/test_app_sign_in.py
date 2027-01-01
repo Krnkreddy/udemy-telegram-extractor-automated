@@ -6,6 +6,7 @@ The phone number, code, password, API ID and hash are invented. Nothing uses the
 
 import asyncio
 import logging
+import os
 
 import pytest
 
@@ -24,7 +25,7 @@ from udemy_app.services.collection import Request, waiting_until  # noqa: E402
 from udemy_app.services.sources import configure_sources, list_sources  # noqa: E402
 from udemy_app.telegram import sign_in  # noqa: E402
 from udemy_app.telegram.credentials import Credentials  # noqa: E402
-from udemy_app.telegram.session_store import SavedSession, SessionStore  # noqa: E402
+from udemy_app.telegram.session_store import INTERRUPTED, SavedSession, SessionStore  # noqa: E402
 from udemy_app.telegram.sign_in import MANUALLY, NotFinished, SignInRefused, StillSignedIn, login, logout  # noqa: E402
 
 API_ID = 7654321
@@ -439,6 +440,123 @@ def test_clock_that_changes_during_the_sign_in(world, server, clock):
     with pytest.raises(NotFinished, match="ended the new session again.*clock"):
         world.login()
     assert not server.signed_in
+
+
+# A program that is killed cannot clean up
+
+KILLED = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[2])
+import test_app_sign_in as tests
+from udemy_app.storage.database import Database
+from udemy_app.telegram.session_store import SessionStore
+
+folder, _, moment, password = sys.argv[1:]
+with Database.open(Path(folder, "app.sqlite3")) as database:
+    world = tests.World(database, lambda: tests.NOW, Path(folder))
+    world.server.password = password or None
+
+    def die(request, answer):
+        if type(request).__name__ == f"{moment}Request":
+            os._exit(9 if world.server.signed_in else 8)
+        return answer
+
+    world.server.change = die
+    if moment == "save":
+        world.store.save = lambda _saved: os._exit(9 if world.server.signed_in else 8)
+    world.login(tests.PHONE, tests.CODE, tests.PASSWORD)
+"""
+
+
+@pytest.mark.parametrize(("moment", "password", "code"), [
+    ("SignIn", "", 9), ("CheckPassword", PASSWORD, 9), ("save", "", 9), ("save", PASSWORD, 9),
+    ("GetPassword", PASSWORD, 8),  # the code was right, but without the password nobody is signed in
+])
+def test_killed_program_leaves_a_session_that_can_be_ended(
+    database, clock, tmp_path, run_python, moment, password, code,
+):
+    database.connection.execute("VACUUM INTO ?", (str(tmp_path / "app.sqlite3"),))
+    script = tmp_path / "killed.py"
+    script.write_text(KILLED)
+    result, _, problem = run_python(script, tmp_path, os.path.dirname(__file__), moment, password)
+    assert result == code, problem
+
+    world = World(database, clock, tmp_path)
+    world.server.signed_in = code == 9
+    saved = world.store.load()
+    assert saved.unfinished and StringSession(saved.session).auth_key
+    with pytest.raises(NotFinished) as caught:
+        world.login()
+    assert str(caught.value) == INTERRUPTED and world.terminal.asked == [] and world.server.connections == 0
+    assert world.store.load() == saved
+    assert world.logout() and world.names() == ["LogOut"]
+    assert not world.server.signed_in and world.nothing_is_saved()
+    world.login()
+    assert not world.store.load().unfinished
+
+
+def test_same_session_is_saved_before_and_after_telegram_says_yes(world, server):
+    server.password, server.home = PASSWORD, 4
+    saved = {}
+    server.before = lambda request: saved.update({type(request).__name__: world.store.load()})
+    world.login(PHONE, CODE, PASSWORD)
+    before = saved["SignInRequest"]
+    assert saved["SendCodeRequest"] is None and before.unfinished and saved["CheckPasswordRequest"] == before
+    assert world.store.load() == SavedSession(before.session)
+
+
+@pytest.mark.parametrize("error", [SessionFileError, ProtectionUnavailable, KeyboardInterrupt])
+def test_telegram_is_not_asked_if_the_session_cannot_be_saved_before(world, server, error):
+    def fail(_session):
+        raise error("the cause")
+
+    world.store.save_unfinished = fail
+    with pytest.raises(error, match="the cause"):
+        world.login()
+    assert world.names() == ["SendCode"] and not server.signed_in and world.nothing_is_saved()
+
+
+def test_sign_in_without_a_code_that_cannot_be_saved_is_ended(world, server):
+    """Here Telegram has signed the user in before the program could save anything."""
+    def change(request, answer):
+        if type(request).__name__ == "SendCodeRequest":
+            return types.auth.SentCodeSuccess(server._welcome())
+        return answer
+
+    server.change = change
+    world.store.save_unfinished = lambda _session: (_ for _ in ()).throw(SessionFileError("The disk is full."))
+    with pytest.raises(NotFinished, match="ended the new session again.*The disk is full"):
+        world.login(PHONE)
+    assert world.names() == ["SendCode", "LogOut"] and not server.signed_in and world.nothing_is_saved()
+
+
+def test_unfinished_file_that_cannot_be_deleted_is_explained_later(world, server):
+    delete, world.store.delete = world.store.delete, lambda: (_ for _ in ()).throw(SessionFileError("in use"))
+    with pytest.raises(SignInRefused, match="too often"):
+        world.login(PHONE, *[WRONG_CODE] * 3)
+    world.store.delete = delete
+    with pytest.raises(NotFinished, match="interrupted"):
+        world.login()
+    assert world.logout() and world.nothing_is_saved()
+
+
+def test_session_that_still_needs_the_password_is_nobody(world, server):
+    """Telegram may also answer like this if the program was killed before the password was entered."""
+    world.login()
+    world.store.save_unfinished(world.store.load().session)
+    break_server(server, rpc("SessionPasswordNeededError"), "LogOut")
+    assert world.logout() and world.nothing_is_saved()
+
+
+def test_unfinished_session_is_kept_without_a_confirmation(world, server):
+    world.login()
+    world.store.save_unfinished(world.store.load().session)
+    break_server(server, ConnectionError, "LogOut")
+    with pytest.raises(StillSignedIn, match="was kept"):
+        world.logout()
+    assert server.signed_in and world.store.load().unfinished
+    assert world.logout() and not server.signed_in and world.nothing_is_saved()
 
 
 # Before the first question

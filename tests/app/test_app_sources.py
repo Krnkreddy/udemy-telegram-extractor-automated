@@ -284,6 +284,39 @@ def test_all_sources_are_accessible(check, clock, access):
     assert finder.asked[6:] == [(name[1:], -1000 - n) for n, name in enumerate(DEFAULT_SOURCES)]  # now by number too
 
 
+@pytest.mark.parametrize("version_2", [True, False])
+def test_known_channel_keeps_its_name_when_somebody_else_takes_it(path, tmp_path, clock, version_2):
+    """Also after an update from version 2, where the channels were saved without sources."""
+    with Database.initialize(path, clock=clock, migrations=VERSION_2 if version_2 else MIGRATIONS) as database:
+        add_channel(database, Channel(-5001, "CourseFolder", "Old"), clock=clock)
+    database, _ = initialize_safely(path, tmp_path / "backups", clock=clock)
+    with database:
+        configure_sources(database, clock=clock)
+        finder, access = all_good(), {}
+        check_sources(database, finder, access.__setitem__, clock=clock, sleep=lambda _seconds: None)
+        assert finder.asked[:3] == [(DEFAULT_SOURCES[0][1:], None), ("coursefolder", -5001), ("Udemy4U", None)]
+
+
+def test_user_decides_if_several_known_channels_have_had_the_name(check, sources, clock, access):
+    add_channel(sources, Channel(-5001, "coursefolder", "Old"), clock=clock)
+    add_channel(sources, Channel(-5002, "CourseFolder", "New"), clock=clock)
+    finder = all_good()
+    report = check(finder)
+    assert [(s.name, s.reason) for s in report.checked if s.status is not S.ACCESSIBLE] == [
+        ("@coursefolder", "not_linked")]
+    assert "coursefolder" not in dict(finder.asked) and len(report.checked) == 6
+    chosen = Channel(-5001, "coursefolder", "Old")
+    record_finding(sources, "@coursefolder", good(chosen), access.__setitem__, clock=clock)
+    finder.answers["coursefolder"] = good(chosen)
+    assert check(finder).complete and finder.asked[-5] == ("coursefolder", -5001)
+
+
+def test_private_source_has_no_name_to_look_for(check, sources, clock):
+    add_source(sources, "coursefolder", clock=clock)
+    add_channel(sources, Channel(-5001, None, "No name"), clock=clock)
+    assert check(all_good()).checked[-1].reason == "not_linked"
+
+
 def test_one_problem_is_not_hidden_by_the_others(check, sources):
     finder = all_good()
     finder.answers["Udemy4U"] = Finding(S.MEMBERSHIP_REQUIRED, "private")

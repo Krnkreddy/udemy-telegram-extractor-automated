@@ -150,6 +150,14 @@ def test_saved_and_loaded(store):
     assert store.delete() and not store.exists() and not store.delete()
 
 
+def test_unfinished_sign_in(store):
+    store.save_unfinished(SAVED.session)
+    assert store.load() == SavedSession(SAVED.session, unfinished=True)
+    assert not any(secret.encode() in store.path.read_bytes() for secret in SECRETS)
+    store.save(SAVED)
+    assert store.load() == SAVED and not SAVED.unfinished and files(store) == ["session.dpapi"]
+
+
 def test_another_user_cannot_read_it(store, paths):
     """Simulated on every system. That Windows itself refuses another user needs a second account."""
     other = SessionStore(paths.telegram_session, FakeProtection("second user"))
@@ -180,7 +188,7 @@ def test_damaged_file(store, damage):
 @pytest.mark.parametrize("content", [
     b"", b"[]", b"{}", b'{"session": "secret"}', b'{"session": "", "access": {}}', b'{"session": 5, "access": {}}',
     b'{"session": "secret", "access": {"x": 1}}', b'{"session": "secret", "access": {"1": "2"}}',
-    b'{"session": "secret", "access": []}', b"\xff",
+    b'{"session": "secret", "access": []}', b"\xff", b'{"session": "secret", "access": {}, "unfinished": 1}',
 ])
 def test_right_encryption_with_wrong_content(store, content):
     store.save(SAVED)
