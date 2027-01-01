@@ -159,9 +159,11 @@ class _Run:
         end = _ChannelEnds(ChannelOutcome.CAUGHT_UP)
         try:
             for saved in list_channels(self.database, only_enabled=True):
+                finished = self.clock()  # saved only for a channel that is caught up, and checked before
                 try:
                     channel = self._find(saved)
                     end = _ChannelEnds(self._collect(channel, saved.last_message_id))
+                    finished = self._checked_time()
                     self.read.append(channel)
                 except _RequestFails as result:
                     end = _ChannelEnds(result.outcome, result.reason)
@@ -176,7 +178,7 @@ class _Run:
                 reports.append(ChannelReport(saved.channel, end.outcome, end.reason))
                 finish_channel(
                     self.database, saved.channel.telegram_id, end.outcome, run_id=self.run_id, reason=end.reason,
-                    clock=self.clock,
+                    clock=lambda: finished,
                 )
                 if isinstance(end, _RunEnds):
                     break
@@ -206,13 +208,13 @@ class _Run:
         if channel.telegram_id != saved.channel.telegram_id:
             raise _ChannelEnds(ChannelOutcome.FAILED, "different_channel")
         if channel != saved.channel:
-            add_channel(self.database, channel, clock=self.clock)
+            add_channel(self.database, channel, clock=self._checked_time)
         return channel
 
     def _collect(self, channel: Channel, position: int | None) -> ChannelOutcome:
         number, start = channel.telegram_id, None
         if position is None:  # the first collection: nothing is saved before its start is confirmed
-            start = first_moment(first_attempt(self.database, number, clock=self.clock))
+            start = first_moment(first_attempt(self.database, number, clock=self._checked_time))
             position = self._last_before(channel, start)
 
         newest = self._ask(Request.HISTORY, lambda: self.gateway.newest_page(channel, PAGE_SIZE))
@@ -220,7 +222,7 @@ class _Run:
             if start is not None:
                 if position:  # this message was read a moment ago
                     raise _ChannelEnds(ChannelOutcome.FAILED, "wrong_start")
-                start_reading(self.database, number, 1, clock=self.clock)
+                start_reading(self.database, number, 1, clock=self._checked_time)
             return ChannelOutcome.CAUGHT_UP
         # This number decides if older messages are still missing, so it must fit the oldest entry.
         if not newest.ids or not _fits(newest, min(newest.ids) - 1):
@@ -240,12 +242,12 @@ class _Run:
             if start is not None:
                 if _contradicts(page, position, start):
                     raise _ChannelEnds(ChannelOutcome.FAILED, "wrong_start")
-                start_reading(self.database, number, position + 1, clock=self.clock)
+                start_reading(self.database, number, position + 1, clock=self._checked_time)
                 start = None
             position = self._save(channel, page).last_message_id
             pages += 1
         if start is not None:
-            start_reading(self.database, number, position + 1, clock=self.clock)
+            start_reading(self.database, number, position + 1, clock=self._checked_time)
         self._save(channel, newest)  # the rest, and edits of messages that were saved earlier
         return ChannelOutcome.CAUGHT_UP
 
@@ -291,11 +293,27 @@ class _Run:
     def _save(self, channel: Channel, page: Page) -> SavedPage:
         for last_attempt in (False, True):
             try:
-                return save_page(self.database, channel.telegram_id, page, run_id=self.run_id, clock=self.clock)
+                return save_page(
+                    self.database, channel.telegram_id, page, run_id=self.run_id, clock=self._checked_time,
+                )
             except DatabaseBusy:
                 if last_attempt:
                     raise
         raise AssertionError("unreachable")
+
+    def _checked_time(self) -> datetime:
+        """
+        The time that is saved with a page or a channel.
+
+        The clock can change after the last answer. So exactly the value that is saved is compared with
+        Telegram's time, and the clock is not read again for it.
+        """
+        moment = self.clock()
+        try:
+            self.gateway.check_time(moment)
+        except AccessDenied as error:
+            raise _RunEnds(ChannelOutcome.FAILED, error.reason) from None
+        return moment
 
     def _ask(self, request: Request, send: Callable[[], Answer]) -> Answer:
         """Send one request, and repeat it after a lost connection or a short wait."""
@@ -324,8 +342,9 @@ class _Run:
                 raise _RequestFails(ChannelOutcome.FAILED, error.reason) from None
 
     def _wait(self, request: Request, seconds: int) -> None:
-        until = self.clock() + timedelta(seconds=seconds)
-        save_wait(self.database, request, until, clock=self.clock)  # also respected after a crash
+        now = self.clock()  # read once: the length of the wait must stay right if the clock changes
+        until = now + timedelta(seconds=seconds)
+        save_wait(self.database, request, until, clock=lambda: now)  # also respected after a crash
         self.waited += seconds
         if seconds > LONGEST_WAIT or self.waited > ALL_WAITS:
             self.wait_until = until

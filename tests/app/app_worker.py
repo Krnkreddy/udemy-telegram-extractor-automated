@@ -56,7 +56,7 @@ def main(mode: str, path: Path, argument: str) -> None:
         return
     if mode == "hold-lock":
         with only_one(path):
-            print("locked", flush=True)
+            print("locked", os.getpid(), flush=True)
             sys.stdin.readline()
         return
     if mode == "migrate":

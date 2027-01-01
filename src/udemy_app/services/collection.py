@@ -183,6 +183,7 @@ def messages_to_retry(database: Database, channel_id: int, *, clock: Clock = utc
 def save_wait(database: Database, request: Request, until: datetime, *, clock: Clock = utc_now) -> None:
     """Remember until when Telegram asked the program to wait. A longer wait is never shortened."""
     with database.transaction() as connection:
+        _move_waits_from_the_future(connection, clock())
         connection.execute(
             "INSERT INTO telegram_waits (request, wait_until, recorded_at) VALUES (?, ?, ?)"
             " ON CONFLICT (request) DO UPDATE SET wait_until = excluded.wait_until, recorded_at = excluded.recorded_at"
@@ -192,11 +193,39 @@ def save_wait(database: Database, request: Request, until: datetime, *, clock: C
 
 
 def waiting_until(database: Database, request: Request, *, clock: Clock = utc_now) -> datetime | None:
-    """The end of a wait that is not over yet."""
+    """
+    The end of a wait that is not over yet.
+
+    If the clock was set back after the wait was saved, the wait can take longer altogether than Telegram
+    asked for. See ``_move_waits_from_the_future``.
+    """
+    now = clock()
+    if database.query("SELECT 1 FROM telegram_waits WHERE recorded_at > ?", (to_text(now),)):
+        with database.transaction() as connection:
+            _move_waits_from_the_future(connection, now)
     rows = database.query(
-        "SELECT wait_until FROM telegram_waits WHERE request = ? AND wait_until > ?", (request, to_text(clock()))
+        "SELECT wait_until FROM telegram_waits WHERE request = ? AND wait_until > ?", (request, to_text(now))
     )
     return datetime.fromisoformat(rows[0][0]) if rows else None
+
+
+def _move_waits_from_the_future(connection: sqlite3.Connection, now: datetime) -> None:
+    """
+    A wait that was recorded later than now shows that the clock was changed.
+
+    Its end means nothing then, but its length is still right. How much of it is over already cannot be
+    known, above all after a new start of the program. So the whole wait begins again now: it can take
+    longer than Telegram asked for, but it does not end too early because of this.
+    """
+    rows = connection.execute(
+        "SELECT request, wait_until, recorded_at FROM telegram_waits WHERE recorded_at > ?", (to_text(now),)
+    ).fetchall()
+    for request, until, recorded in rows:
+        length = datetime.fromisoformat(until) - datetime.fromisoformat(recorded)
+        connection.execute(
+            "UPDATE telegram_waits SET wait_until = ?, recorded_at = ? WHERE request = ?",
+            (to_text(now + length), to_text(now), request),
+        )
 
 
 def _first_attempt_key(channel_id: int) -> str:

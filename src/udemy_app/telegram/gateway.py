@@ -21,6 +21,16 @@ must follow these rules:
   the same rules: when in doubt it raises ``IncompleteAnswer``. The collector asks for the message
   itself and checks its time, but it has to believe that time.
 
+The right time
+--------------
+The start of the first collection and the end of each wait come from the computer's clock. Only
+Telegram's time can show that this clock is wrong. So a gateway compares them before each request
+and again after its answer. If they differ, it raises ``WrongClock`` and returns nothing. Only a
+``RateLimited`` is passed on in any case, because Telegram's wait must not get lost.
+
+The clock can still change after that. So the collector has each time checked with ``check_time``
+before it saves it.
+
 The simulated Telegram of the tests cannot prove that the real one behaves like this. The real
 gateway must therefore pass its own acceptance test with real Telethon objects before it is used:
 several pages in a row, gaps in the numbers, deleted messages, pages of only deleted messages,
@@ -65,6 +75,13 @@ class Gateway(Protocol):
 
     def messages(self, channel: Channel, ids: Sequence[int]) -> Page:
         """Exactly these messages, each in one of the three groups, with ``after`` = None."""
+
+    def check_time(self, moment: datetime) -> None:
+        """
+        Raise ``WrongClock`` if ``moment``, read from the computer's clock just now, is not Telegram's time.
+
+        It sends no request. When in doubt, for example before the first answer, the time is wrong.
+        """
 
 
 class GatewayError(AppError):
@@ -115,3 +132,9 @@ class AccountLimited(AccessDenied):
 
 class ApiIdRefused(AccessDenied):
     reason = "api_id_refused"
+
+
+class WrongClock(AccessDenied):
+    """The computer's clock differs from Telegram's time."""
+
+    reason = "wrong_clock"
