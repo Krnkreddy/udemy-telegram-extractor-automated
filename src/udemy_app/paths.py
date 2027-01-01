@@ -31,6 +31,10 @@ class AppPaths:
         return self.root / "logs"
 
     @property
+    def telegram_session(self) -> Path:
+        return self.root / "telegram" / "session.dpapi"
+
+    @property
     def exports(self) -> Path:
         return self.root / "exports"
 

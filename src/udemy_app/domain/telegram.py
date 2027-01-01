@@ -1,7 +1,9 @@
 """What the application knows about a Telegram message. Nothing here depends on Telethon."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+
+from udemy_app.domain.status import SourceStatus
 
 
 @dataclass(frozen=True)
@@ -9,6 +11,26 @@ class Channel:
     telegram_id: int  # Telegram's own number of the channel
     username: str | None = None
     title: str | None = None
+
+
+@dataclass(frozen=True)
+class Finding:
+    """What a check of one source found. ``reason`` is a short code without private data."""
+
+    status: SourceStatus
+    reason: str
+    channel: Channel | None = None
+    access: int | None = field(default=None, repr=False)  # valid only for the current sign-in
+
+
+@dataclass(frozen=True)
+class JoinedChat:
+    """A channel or group of the user's own list. Nothing of it is saved unless the user chooses it."""
+
+    title: str
+    kind: str
+    username: str | None = None
+    entity: object = field(default=None, repr=False)  # None if the application does not support it
 
 
 @dataclass(frozen=True)

@@ -19,8 +19,8 @@ from udemy_app.storage.database import Database
 from udemy_app.storage.migrations import MIGRATIONS, Migration
 
 WORKER = Path(__file__).with_name("app_worker.py")
-THIRD = Migration(3, "add a note", ("ALTER TABLE channels ADD COLUMN note TEXT", "CREATE TABLE extra (id INTEGER)"))
-BROKEN = Migration(3, "broken", ("CREATE TABLE extra (id INTEGER)", "CREATE TABLE extra (id INTEGER)"))
+NEXT = Migration(len(MIGRATIONS) + 1, "add a note", ("ALTER TABLE channels ADD COLUMN note TEXT", "CREATE TABLE extra (id INTEGER)"))
+BROKEN = Migration(len(MIGRATIONS) + 1, "broken", ("CREATE TABLE extra (id INTEGER)", "CREATE TABLE extra (id INTEGER)"))
 
 
 def raw(path, *statements):
@@ -37,7 +37,7 @@ def test_new_database(database):
     assert tables(database) == {
         "channels", "messages", "links", "discoveries", "jobs", "attempts",
         "courses", "course_links", "job_results", "runs", "settings", "schema_migrations",
-        "channel_progress", "collection_results", "message_issues", "telegram_waits",
+        "channel_progress", "collection_results", "message_issues", "telegram_waits", "sources",
     }
     assert database.schema_version() == MIGRATIONS[-1].version
     assert database.query("PRAGMA journal_mode")[0][0] == "wal"
@@ -72,13 +72,13 @@ def test_several_processes_can_initialize_at_once(path, run_together):
 def test_migration_keeps_data_and_makes_a_backup_first(database, path, tmp_path, add_links, clock):
     add_links(2)
     database.close()
-    migrated, saved = initialize_safely(path, tmp_path / "backups", clock=clock, migrations=(*MIGRATIONS, THIRD))
+    migrated, saved = initialize_safely(path, tmp_path / "backups", clock=clock, migrations=(*MIGRATIONS, NEXT))
     with migrated:
-        assert migrated.schema_version((*MIGRATIONS, THIRD)) == 3
+        assert migrated.schema_version((*MIGRATIONS, NEXT)) == 4
         assert "extra" in tables(migrated)
         assert migrated.query("SELECT count(*) FROM links")[0][0] == 2
-    assert saved.schema_version == 2 and saved.counts["links"] == 2
-    assert validate_backup(saved.path).schema_version == 2
+    assert saved.schema_version == 3 and saved.counts["links"] == 2
+    assert validate_backup(saved.path).schema_version == 3
 
 
 def test_no_backup_is_made_without_a_migration(database, path, tmp_path):
@@ -92,7 +92,7 @@ def test_failed_migration_changes_nothing(database, path, add_links):
     with pytest.raises(DatabaseError):
         Database.initialize(path, migrations=(*MIGRATIONS, BROKEN))
     with Database.open(path) as again:
-        assert again.schema_version() == 2 and "extra" not in tables(again)
+        assert again.schema_version() == 3 and "extra" not in tables(again)
         assert again.query("SELECT count(*) FROM links")[0][0] == 2
 
 

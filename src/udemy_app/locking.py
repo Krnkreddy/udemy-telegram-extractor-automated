@@ -8,6 +8,8 @@ from pathlib import Path
 
 from udemy_app.errors import AlreadyCollecting
 
+COLLECTING = "Links are already being collected. Wait until that is finished."
+
 if os.name == "nt":
     import msvcrt
 
@@ -25,12 +27,12 @@ else:
 
 
 @contextmanager
-def only_one(path: Path) -> Iterator[None]:
+def only_one(path: Path, message: str = COLLECTING) -> Iterator[None]:
     """
     Hold the lock, or raise ``AlreadyCollecting`` at once. The empty file stays: only the lock counts.
 
-    Any other problem, such as a missing permission or a disk without locks, stays an ``OSError``:
-    it does not mean that somebody else is collecting.
+    ``message`` is the text of that error. Any other problem, such as a missing permission or a disk without
+    locks, stays an ``OSError``: it does not mean that somebody else holds the lock.
     """
     handle = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
@@ -39,7 +41,7 @@ def only_one(path: Path) -> Iterator[None]:
         except OSError as error:
             if error.errno not in _TAKEN:
                 raise
-            raise AlreadyCollecting("Links are already being collected. Wait until that is finished.") from None
+            raise AlreadyCollecting(message) from None
         yield
     finally:
         os.close(handle)  # this also releases the lock

@@ -1,13 +1,19 @@
-"""A small command line to create, inspect and back up the database. It never uses the network."""
+"""
+The command line. Only ``login``, ``logout`` and ``channels`` use the network; see ``telegram.py``.
+
+No command collects messages yet.
+"""
 
 import argparse
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from udemy_app.cli.telegram import add_telegram_commands, describe
 from udemy_app.errors import AppError
 from udemy_app.paths import AppPaths, create_folder, resolve_paths
 from udemy_app.services.queue import JobQueue
+from udemy_app.services.sources import configure_sources, list_sources
 from udemy_app.storage.backup import BackupReport, create_backup, initialize_safely, rehearse_restore
 from udemy_app.storage.database import Database
 
@@ -22,13 +28,15 @@ def main(arguments: Sequence[str] | None = None) -> int:
         return options.command(resolve_paths(options.data_dir), options)
     except AppError as error:
         print(f"Error: {error}", file=sys.stderr)
+    except KeyboardInterrupt:
+        print("Stopped.", file=sys.stderr)
     except Exception as error:  # the text could contain private data, so only the type is shown
         print(f"Unexpected error: {type(error).__name__}", file=sys.stderr)
     return 1
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="udemy_app", description="Udemy and Telegram application: database tools")
+    parser = argparse.ArgumentParser(prog="udemy_app", description="Udemy and Telegram application")
     parser.add_argument("--data-dir", help="full path of the data folder, instead of the default")
     commands = parser.add_subparsers(required=True, metavar="COMMAND")
     for name, command, text in (
@@ -43,6 +51,7 @@ def _parser() -> argparse.ArgumentParser:
         sub.set_defaults(command=command)
         if command is _verify_backup:
             sub.add_argument("file", type=Path, help="the backup file")
+    add_telegram_commands(commands)
     return parser
 
 
@@ -53,6 +62,7 @@ def _init(paths: AppPaths, _options: argparse.Namespace) -> int:
     with database:
         if saved:
             print(f"Backup before the update: {_shown(saved.path)}")
+        configure_sources(database)
         print(f"The database is ready. Schema version: {database.schema_version()}")
         print(f"Data folder: {_shown(paths.root)}")
     return 0
@@ -64,6 +74,9 @@ def _status(paths: AppPaths, _options: argparse.Namespace) -> int:
         print(f"Schema version: {database.schema_version()}")
         for table in ("channels", "messages", "links", "discoveries", "course_links"):
             print(f"{table}: {database.query(f'SELECT count(*) FROM {table}')[0][0]}")
+        print("Sources, as of the last check:")
+        for source in list_sources(database):
+            print(f"  {describe(source)}")
     return 0
 
 

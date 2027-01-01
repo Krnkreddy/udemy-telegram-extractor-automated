@@ -1629,4 +1629,4 @@ def test_other_telethon_versions_are_refused(server, monkeypatch):
 def test_required_version_is_the_same_everywhere():
     from pathlib import Path
     text = (Path(__file__).resolve().parents[2] / "requirements-app.txt").read_text()
-    assert text.split() == [f"telethon=={client_module.TELETHON_VERSION}"]
+    assert text.split() == [f"telethon=={client_module.TELETHON_VERSION}", "python-dotenv==1.2.5"]

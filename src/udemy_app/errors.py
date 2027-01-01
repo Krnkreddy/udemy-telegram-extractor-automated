@@ -33,6 +33,26 @@ class AlreadyCollecting(AppError):
     """Another process is collecting right now."""
 
 
+class CredentialsError(AppError):
+    """The Telegram API ID or hash is missing or invalid."""
+
+
+class SessionError(AppError):
+    """Base of all errors of the saved Telegram sign-in."""
+
+
+class ProtectionUnavailable(SessionError):
+    """This computer cannot encrypt the sign-in, so it is never saved."""
+
+
+class SessionUnreadable(SessionError):
+    """The saved sign-in is damaged, or it belongs to another Windows user or computer."""
+
+
+class SessionFileError(SessionError):
+    """The file of the sign-in cannot be read, written or deleted."""
+
+
 class DatabaseError(AppError):
     """Base of all database errors."""
 

@@ -251,4 +251,24 @@ _COLLECTION = Migration(2, "telegram collection", (
     """,
 ))
 
-MIGRATIONS: tuple[Migration, ...] = (_INITIAL, _COLLECTION)
+_SOURCES = Migration(3, "telegram sources", (
+    # A source is what the user configured. Its channel is unknown until Telegram was asked.
+    """
+    CREATE TABLE sources (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (length(name) > 0),
+        channel_id INTEGER UNIQUE REFERENCES channels (id),
+        status TEXT NOT NULL DEFAULT 'unchecked' CHECK (status IN (
+            'unchecked', 'accessible', 'membership_required', 'inaccessible', 'resolution_error'
+        )),
+        reason TEXT,
+        checked_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        CHECK (status <> 'accessible' OR channel_id IS NOT NULL),
+        CHECK ((status = 'unchecked') = (checked_at IS NULL))
+    )
+    """,
+))
+
+MIGRATIONS: tuple[Migration, ...] = (_INITIAL, _COLLECTION, _SOURCES)

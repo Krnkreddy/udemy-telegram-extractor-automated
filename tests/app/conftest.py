@@ -1,6 +1,8 @@
 """Everything here runs in temporary folders. The real data folder is never used."""
 
+import asyncio
 import os
+import socket
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -37,6 +39,19 @@ def isolated_folders(tmp_path, monkeypatch):
     for name in ("HOME", "USERPROFILE", "LOCALAPPDATA", "XDG_DATA_HOME"):
         monkeypatch.setenv(name, str(home))
     monkeypatch.delenv("UDEMY_TELEGRAM_DATA_DIR", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    """Even a mistake in a test cannot reach Telegram. asyncio's own local sockets do not need these functions."""
+    def refuse(*_arguments, **_options):
+        raise AssertionError("a test tried to use the network")
+
+    for name in ("getaddrinfo", "create_connection"):
+        monkeypatch.setattr(socket, name, refuse)
+        monkeypatch.setattr(asyncio.BaseEventLoop, name, refuse)
+    if "telethon.network.connection.connection" in sys.modules:
+        monkeypatch.setattr("telethon.network.connection.connection.Connection.connect", refuse)
 
 
 @pytest.fixture

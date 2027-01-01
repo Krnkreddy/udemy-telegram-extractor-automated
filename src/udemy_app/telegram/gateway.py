@@ -39,6 +39,7 @@ partial answers, the start of the first collection, and an interruption during e
 
 from collections.abc import Sequence
 from datetime import datetime
+from enum import StrEnum
 from typing import Protocol
 
 from udemy_app.domain.telegram import Channel, Page
@@ -112,10 +113,26 @@ class RateLimited(GatewayError):
         self.seconds = seconds
 
 
+class Cause(StrEnum):
+    """What Telegram says about a channel that is not available."""
+
+    PRIVATE = "private"  # not a member, or removed: Telegram does not tell the difference
+    BANNED = "banned"
+    FORBIDDEN = "forbidden"
+    UNKNOWN_CHANNEL = "unknown_channel"  # above all an access value that is not valid for this sign-in
+    UNUSED_NAME = "unused_name"
+    INVALID_NAME = "invalid_name"
+    NOT_FOUND = "not_found"  # no error from Telegram, but no usable channel either
+
+
 class ChannelUnavailable(GatewayError):
     """The channel is private, was removed or changed its name. Other channels are not affected."""
 
     reason = "channel_unavailable"
+
+    def __init__(self, cause: Cause = Cause.NOT_FOUND) -> None:
+        super().__init__()
+        self.cause = cause
 
 
 class AccessDenied(GatewayError):
@@ -138,3 +155,14 @@ class WrongClock(AccessDenied):
     """The computer's clock differs from Telegram's time."""
 
     reason = "wrong_clock"
+
+
+# For the user, by the reason of the error.
+EXPLAINED = {
+    "connection_lost": "There is no connection to Telegram, or it did not answer in time.",
+    "incomplete_answer": "Telegram's answer was not complete.",
+    "not_signed_in": "Telegram does not accept this session any more. Run logout, then login.",
+    "account_limited": "Telegram has limited this account. Open the Telegram app for details.",
+    "api_id_refused": "Telegram refuses the configured API ID or hash.",
+    "wrong_clock": "The computer's clock differs from Telegram's time by more than a minute. Correct it first.",
+}
