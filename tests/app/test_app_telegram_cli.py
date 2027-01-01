@@ -231,6 +231,24 @@ def test_logout_without_a_connection(signed_in, telegram):
     assert code == 1 and "was kept" in errors and "signed out" not in output and signed_in.store.exists()
 
 
+@pytest.mark.parametrize("unfinished", [False, True])
+def test_logout_that_asks_for_the_password_is_not_reported_as_done(signed_in, telegram, unfinished):
+    from telethon.errors import SessionPasswordNeededError
+
+    def before(request):
+        raise SessionPasswordNeededError(request)
+
+    if unfinished:
+        signed_in.store.save_unfinished(signed_in.store.load().session)
+    telegram.before = before
+    code, output, errors = signed_in.run("logout")
+    assert code == 1 and output == "" and "did not confirm" in errors and "may still be active" in errors
+    assert "Settings > Devices" in errors and signed_in.store.exists() and telegram.signed_in
+    telegram.before = None
+    code, output, _ = signed_in.run("logout")
+    assert code == 0 and "signed out" in output and not signed_in.store.exists() and not telegram.signed_in
+
+
 @pytest.mark.parametrize("answer", ["", "delete", "yes", "DELETE it", EOFError, KeyboardInterrupt])
 def test_local_logout_needs_the_exact_word(signed_in, telegram, answer):
     assert signed_in.run("logout", "--local-only", answers=[answer])[0] == 1

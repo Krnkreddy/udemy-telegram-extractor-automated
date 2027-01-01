@@ -541,12 +541,19 @@ def test_unfinished_file_that_cannot_be_deleted_is_explained_later(world, server
     assert world.logout() and world.nothing_is_saved()
 
 
-def test_session_that_still_needs_the_password_is_nobody(world, server):
-    """Telegram may also answer like this if the program was killed before the password was entered."""
+@pytest.mark.parametrize("unfinished", [False, True])
+def test_question_for_the_password_does_not_confirm_a_sign_out(world, server, unfinished):
     world.login()
-    world.store.save_unfinished(world.store.load().session)
+    if unfinished:
+        world.store.save_unfinished(world.store.load().session)
+    before, saved = world.store.path.read_bytes(), world.store.load()
     break_server(server, rpc("SessionPasswordNeededError"), "LogOut")
-    assert world.logout() and world.nothing_is_saved()
+    with pytest.raises(StillSignedIn, match="did not confirm the sign-out.*was kept.*may still be active") as caught:
+        world.logout()
+    assert "Settings > Devices" in str(caught.value) and saved.session not in str(caught.value)
+    assert server.signed_in and world.store.path.read_bytes() == before
+    assert saved.unfinished == unfinished and world.statuses() == {("unchecked", "new_sign_in")}
+    assert world.logout() and not server.signed_in and world.nothing_is_saved()  # only now it is confirmed
 
 
 def test_unfinished_session_is_kept_without_a_confirmation(world, server):

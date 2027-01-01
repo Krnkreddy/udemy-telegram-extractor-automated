@@ -279,12 +279,14 @@ def logout(
     with SignIn(client, clock=clock, **options) as telegram:
         try:
             telegram.sign_out()
-        except (SessionEnded, PasswordNeeded):  # an unfinished sign-in that still needs the password is none
+        except SessionEnded:
             pass
         except (Exception, KeyboardInterrupt) as error:
             if isinstance(error, RateLimited):
                 _remember_wait(database, error, clock)
             cause = str(_explained(error)) if isinstance(error, AppError) else type(error).__name__
+            if isinstance(error, PasswordNeeded):  # it says nothing about the end of the session
+                cause = "Telegram asked for the two-step password, so the session may still be active."
             raise StillSignedIn(
                 f"Telegram did not confirm the sign-out, so the saved sign-in was kept. Cause: {cause}"
                 " Try again later. If that never works, end the session in Telegram under Settings > Devices and"
