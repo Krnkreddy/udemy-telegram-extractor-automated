@@ -217,6 +217,22 @@ class _FakeClient:
         raise AssertionError("the service must never sign in or prompt")
 
 
+class _GatedClient(_FakeClient):
+    """Every request waits until the test opens its gate, so the test sets the order."""
+
+    def __init__(self, **options):
+        super().__init__(**options)
+        self.gates = []
+        self.seen = []  # the setting at the start of each request
+
+    async def __call__(self, request):
+        gate = asyncio.Event()
+        self.seen.append(self.flood_sleep_threshold)
+        self.gates.append(gate)
+        await gate.wait()
+        return await super().__call__(request)
+
+
 @pytest.fixture
 def make_service(stem, lock_path):
     """Build a service whose factory hands out ``client`` and counts constructions."""
@@ -1889,6 +1905,201 @@ class TestRateLimitsOfACallerClient:
         await client.connect()
         assert (await make_service().check_health(client=client)).ok
         assert client.flood_sleep_threshold == 7
+
+    # F-12: a setting changed by the caller during a check must survive it.
+
+    @staticmethod
+    async def _start_check(service, client):
+        """Start a check and wait until its request is under way."""
+        running = len(client.gates)
+        task = asyncio.create_task(service.check_health(client=client))
+        await _until(lambda: len(client.gates) > running, task)
+        assert len(client.gates) == running + 1
+        return task
+
+    @staticmethod
+    async def _finish(client, tasks, order):
+        for number in order:
+            client.gates[number].set()
+            assert (await tasks[number]).ok
+
+    @pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["first ends first", "second ends first"])
+    @pytest.mark.parametrize("value", [7, 0])
+    async def test_a_change_between_the_starts_of_two_checks_is_kept(self, make_service, value, order):
+        """Condition A. The change has to come between the two starts."""
+        client, service = _GatedClient(), make_service()
+        await client.connect()
+        first = await self._start_check(service, client)
+        client.flood_sleep_threshold = value
+        second = await self._start_check(service, client)
+        await self._finish(client, (first, second), order)
+        assert client.seen == [0, 0]
+        assert client.flood_sleep_threshold == value
+
+    @pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["first ends first", "second ends first"])
+    @pytest.mark.parametrize("value", [7, 0])
+    async def test_a_change_after_both_checks_started_is_kept(self, make_service, value, order):
+        client, service = _GatedClient(), make_service()
+        await client.connect()
+        tasks = [await self._start_check(service, client) for _ in range(2)]
+        client.flood_sleep_threshold = value
+        await self._finish(client, tasks, order)
+        assert client.flood_sleep_threshold == value
+
+    async def test_the_last_of_several_changes_is_kept(self, make_service):
+        client, service = _GatedClient(), make_service()
+        await client.connect()
+        tasks = [await self._start_check(service, client)]
+        for value in (7, 0):
+            client.flood_sleep_threshold = value
+            tasks.append(await self._start_check(service, client))
+        await self._finish(client, tasks, (0, 1, 2))
+        assert client.seen == [0, 0, 0]
+        assert client.flood_sleep_threshold == 0
+
+    @pytest.mark.parametrize("cancelled", [0, 1], ids=["first", "second"])
+    async def test_a_change_survives_the_cancellation_of_one_overlapping_check(self, make_service, cancelled):
+        client, service = _GatedClient(), make_service()
+        await client.connect()
+        first = await self._start_check(service, client)
+        client.flood_sleep_threshold = 7
+        tasks = (first, await self._start_check(service, client))
+        tasks[cancelled].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tasks[cancelled]
+        assert client.flood_sleep_threshold == 0  # the other check is still running
+        await self._finish(client, tasks, (1 - cancelled,))
+        assert client.flood_sleep_threshold == 7
+
+    async def test_an_explicit_zero_is_kept(self, make_service):
+        """Condition B. One check is enough."""
+        client = _GatedClient()
+        await client.connect()
+        task = await self._start_check(make_service(), client)
+        client.flood_sleep_threshold = 0
+        await self._finish(client, (task,), (0,))
+        assert client.flood_sleep_threshold == 0
+
+    @pytest.mark.parametrize(
+        ("outcome", "status"),
+        [
+            (ConnectionError("synthetic"), AuthStatus.CONNECTION_FAILED),
+            (errors.FloodWaitError(request=None, capture=9), AuthStatus.RATE_LIMITED),
+            ("hang", AuthStatus.TIMEOUT),
+            ("cancel", None),
+        ],
+        ids=["error", "rate limit", "timeout", "cancellation"],
+    )
+    async def test_an_explicit_zero_is_kept_however_the_check_ends(self, make_service, outcome, status):
+        class Client(_FakeClient):
+            async def __call__(self, request):
+                self.flood_sleep_threshold = 0
+                return await super().__call__(request)
+
+        client = Client(rpc={GetStateRequest: "hang" if outcome == "cancel" else outcome})
+        await client.connect()
+        service = make_service(rpc_timeout_seconds=30 if outcome == "cancel" else 0.05)
+        task = asyncio.create_task(service.check_health(client=client))
+        if outcome == "cancel":
+            await _until(lambda: client.requests, task)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            assert (await task).status is status
+        assert client.flood_sleep_threshold == 0
+
+    @pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["first ends first", "second ends first"])
+    async def test_an_unchanged_setting_returns_only_after_the_last_check(self, make_service, order):
+        client, service = _GatedClient(), make_service()
+        await client.connect()
+        tasks = [await self._start_check(service, client) for _ in range(2)]
+        await self._finish(client, tasks, order[:1])
+        assert client.flood_sleep_threshold == 0
+        await self._finish(client, tasks, order[1:])
+        assert client.seen == [0, 0]
+        assert client.flood_sleep_threshold == 60
+
+    async def test_sequential_checks_do_not_remember_an_earlier_setting(self, make_service):
+        client, service = _FakeClient(), make_service()
+        await client.connect()
+        for value in (60, 0, 45):
+            client.flood_sleep_threshold = value
+            assert (await service.check_health(client=client)).ok
+            assert client.flood_sleep_threshold == value
+        assert client.thresholds == [0, 0, 0]
+
+    async def test_checks_of_different_clients_are_independent(self, make_service):
+        slow, quick, service = _GatedClient(), _GatedClient(), make_service()
+        quick.flood_sleep_threshold = 45
+        await slow.connect()
+        await quick.connect()
+        waiting = await self._start_check(service, slow)
+        task = await asyncio.wait_for(self._start_check(service, quick), 5)
+        await asyncio.wait_for(self._finish(quick, (task,), (0,)), 5)
+        assert quick.flood_sleep_threshold == 45
+        assert not waiting.done() and slow.flood_sleep_threshold == 0
+        await self._finish(slow, (waiting,), (0,))
+        assert slow.flood_sleep_threshold == 60
+
+    @pytest.mark.parametrize(("change", "expected"), [(None, 60), (0, 0)], ids=["unchanged", "explicit zero"])
+    async def test_the_marker_works_with_telethons_own_client(
+        self, telethon_client, make_service, change, expected
+    ):
+        answers = []
+
+        def send(_request, ordered=False):
+            answers.append(asyncio.get_running_loop().create_future())
+            return answers[-1]
+
+        telethon_client._sender.send = send
+        task = asyncio.create_task(make_service().check_health(client=telethon_client))
+        await _until(lambda: answers, task)
+        during = telethon_client.flood_sleep_threshold
+        assert during == 0 and during is auth._FLOOD_SLEEP_SUSPENDED[id(telethon_client)].marker
+        if change is not None:
+            telethon_client.flood_sleep_threshold = change
+        answers[0].set_result(SimpleNamespace(pts=1))
+        assert (await task).ok
+        assert telethon_client.flood_sleep_threshold == expected
+
+    async def test_a_remembered_rate_limit_is_reported_at_once(self, telethon_client, make_service):
+        """The second check gets Telethon's own stored answer, without a new request."""
+        sent, send = [], telethon_client._sender.send
+
+        def counting_send(request, ordered=False):
+            sent.append(request)
+            return send(request, ordered)
+
+        telethon_client._sender.send = counting_send
+        service = make_service(rpc_timeout_seconds=5)
+        for _ in range(2):
+            report = await asyncio.wait_for(service.check_health(client=telethon_client), 4)
+            assert report.status is AuthStatus.RATE_LIMITED
+            assert telethon_client.flood_sleep_threshold == 60
+        assert len(sent) == 1
+
+    async def test_telethons_setter_keeps_the_marker(self, telethon_client):
+        """Guard: a Telethon update that converts the value would bring F-12 back."""
+        marker = auth._SuspendedFloodSleep()
+        telethon_client.flood_sleep_threshold = marker
+        value = telethon_client.flood_sleep_threshold
+        assert value is marker
+        assert value == 0 and isinstance(value, int)
+        assert bool(value) is True
+        assert telethon_client.flood_sleep_threshold is marker
+        telethon_client.flood_sleep_threshold = 45
+        assert telethon_client.flood_sleep_threshold == 45
+
+    @pytest.mark.parametrize("zero", [0, None])
+    async def test_a_callers_zero_is_not_the_marker(self, telethon_client, zero):
+        marker = auth._SuspendedFloodSleep()
+        telethon_client.flood_sleep_threshold = marker
+        assert telethon_client.flood_sleep_threshold is marker
+        telethon_client.flood_sleep_threshold = zero
+        value = telethon_client.flood_sleep_threshold
+        assert value is not marker
+        assert value == 0 and bool(value) is False
 
 
 # ── real Telethon client object, transport replaced ───────────────────────

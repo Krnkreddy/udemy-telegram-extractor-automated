@@ -6,13 +6,15 @@ Updated 22 December 2026: the Windows verification with runner REV5 is recorded 
 
 Updated 23 December 2026: finding F-12, found by the automated Codex review of pull request 8, is recorded as **open** in section 12, and an inaccurate statement about F-3 in section 3 is corrected. F-12 covers two separate conditions, and only one of them needs overlapping health checks. Documentation only. No code or tests were changed for it. Section 12 also gained a network limitation (item 13) and an unverified observation about threads (item 14), both from the final review of pull request 8.
 
+Updated 24 December 2026: F-12 is **closed**. The correction was verified on Windows with runner REV6 and accepted by the operator, see section 17. Documentation only.
+
 | Question | Answer |
 |---|---|
 | Are F-1, F-2 and F-3 corrected? | **Yes,** in the two authorized files |
 | Linux workspace tests | **194 of 194** focused, **1063 of 1066** full suite. The 3 failures are the known Linux-only ones |
-| Windows verification | **PASSED, offline only.** Runner REV5, run `24bee34099df`, 82 of 82 checks. See section 15 |
+| Windows verification | **PASSED, offline only.** Runner REV5, run `24bee34099df`, 82 of 82 checks. See section 15. The later F-12 correction passed separately with runner REV6, run `7c791daf8306`, 82 of 82 checks. See section 17 |
 | Accepted by the operator? | **Yes, as a standalone module with limitations.** Not application integration or production validation. See section 16 |
-| Is there an open defect in these corrections? | **Yes, F-12.** A caller's change to the rate-limit wait setting during a health check can be lost, in two separate conditions. See section 12 |
+| Is there an open defect in these corrections? | **No confirmed defect is open in the corrections of F-1, F-2 and F-3.** F-12, a defect in the F-3 correction, was closed on 24 December 2026, see sections 12 and 17. Findings F-4, F-5 and F-6 and the unverified thread observation remain open, see section 12 |
 
 **All test results in sections 5 to 7 come from a separate Linux workspace. They are not Windows evidence.** The Windows evidence for these files is in section 15. The earlier Windows run `aebe205b9a0c` covers the old version of these files, not this one.
 
@@ -41,7 +43,7 @@ Everything matched, so work could start.
 
 **How the Git status was obtained.** I cannot run `git status` on your PC. I read the Git index and compared it with a fresh listing of the project's folders. No tracked file is missing. No file in the folders that hold tracked files was newer than the start of the last Windows run, except the three reports I added since. That run listed 17 modified and 31 untracked files, which gives 34 untracked now. The Windows run in section 15 recorded the status directly.
 
-**Backups:** exact copies of both original files are in the project's shared files, in `c2_2_3_b_correction/original_backup/`. Their hashes match the originals.
+**Backups:** Before any change, exact copies of the original files were saved outside the repository, in the project's shared files. Their hashes were verified against the recorded original values.
 
 ## 3. Source changes
 
@@ -70,7 +72,7 @@ Everything matched, so work could start.
 
 - `_flood_waits_raised()` lowers Telethon's client-wide setting to 0 during the check and restores it afterwards. Both kinds of client use it.
 - Overlapping checks restore the value once, at the end.
-- **Corrected on 23 December 2026:** this report used to say that a value the caller changes meanwhile is kept. That is not always true. The change is lost if another check of the same client starts before the running one ends (condition A), or if the new value is exactly 0, even without overlapping checks (condition B). The earlier value is then restored. Both conditions are open finding F-12, see section 12.
+- **Corrected on 23 December 2026:** this report used to say that a value the caller changes meanwhile is kept. That is not always true. The change is lost if another check of the same client starts before the running one ends (condition A), or if the new value is exactly 0, even without overlapping checks (condition B). The earlier value is then restored. Both conditions were recorded as finding F-12, see section 12. **Update of 24 December 2026:** F-12 has been corrected and closed, see section 17.
 - The description of `probe_client_health()` states that the client should be idle.
 
 ## 4. Test changes
@@ -268,7 +270,7 @@ The confirmed decisions and Option A were followed without change. The nine addi
 8. **A cancellation in the same instant as Telegram's confirmation** can lose the confirmation. Files are then kept.
 9. **The client passed to `check_health(client=...)` should be idle.** A scan running at the same time could end early on a rate limit.
 10. **The correction relies on how Telethon 1.45.0 behaves.** Keep it pinned. Two tests would reveal a change.
-11. Findings F-4, F-5, F-6 and F-12 are still open. F-12 is described below.
+11. Findings F-4, F-5 and F-6 are still open. F-12 was also open until 24 December 2026 and is now closed. It is described below and in section 17.
 12. The same assistant wrote the design, code, tests and this report. No second person has reviewed them.
 13. **If a client's event loop is already closed, its network connection may stay open briefly,** even after the lock is free. See "Lock release and the network connection" below.
 14. **Use from several threads at the same time is not specified.** See the unverified observation below.
@@ -298,16 +300,19 @@ This was already named as a remaining risk in the approved design. It does not c
 
 Before application integration, the calling rules should either limit the service to one thread or the shared set should be protected and tested. No code or tests have been changed for this, and that work is not authorized.
 
-### Finding F-12 (OPEN): a health check can lose the caller's rate-limit setting
+### Finding F-12 (CLOSED on 24 December 2026): a health check can lose the caller's rate-limit setting
 
 | Item | Value |
 |---|---|
-| Status | **OPEN.** Not corrected and not reverified |
+| Status | **CLOSED on 24 December 2026:** verified correction, accepted by the operator, with limitations. See section 17 |
+| Earlier status, 23 December 2026 | OPEN. Not corrected and not reverified |
 | Found by | Condition A: automated Codex review of pull request 8, on 22 December 2026, [review comment](https://github.com/Krnkreddy/udemy-telegram-extractor-automated/pull/8#discussion_r5021256166). Condition B: found on 23 December 2026 while checking condition A |
 | Location | `_flood_waits_raised()` in `src/udemy_common/telegram_auth_service.py` |
 | Why F-12 | The audit report of C2.2.3-B already uses F-1 to F-11 |
 
 Severity: P2, as rated by Codex for the original finding (Condition A). Condition B was subsequently confirmed as a related manifestation of the same defect; it was not separately rated by Codex.
+
+**The rest of this section is the original record of 23 December 2026, from before the correction.** The service it describes is the version in section 14, not the current one.
 
 **The defect.** During a health check, the service sets the client's rate-limit wait setting (`flood_sleep_threshold`) to 0. When the last running check ends and the setting is 0, the service assumes that the caller did not change it and restores the value it saved first. In two separate conditions that assumption is wrong and the caller's change is lost. **Overlapping health checks are needed for condition A only.**
 
@@ -338,6 +343,8 @@ Severity: P2, as rated by Codex for the original finding (Condition A). Conditio
 
 No code or tests have been changed for this finding. This work is not authorized yet.
 
+**End of the original record.** All three requirements above have been met since, see section 17.
+
 ## 13. Final Git state
 
 | Item | Value |
@@ -351,6 +358,8 @@ Both corrected files were already untracked, so they do not appear as "modified"
 
 ## 14. Files changed or created
 
+**Later versions:** the F-12 correction changed the service and the test file again. The current hashes are in section 17.
+
 | File | Action | SHA-256 |
 |---|---|---|
 | `src/udemy_common/telegram_auth_service.py` | Changed | `122849638F38FA578AC07BA86BCF1CC22D8003AF7EEABD02A62702666723A6B9` |
@@ -359,6 +368,8 @@ Both corrected files were already untracked, so they do not appear as "modified"
 | `C2_2_3_B_CORRECTION_WINDOWS_VERIFICATION_SAFE_RUNNER.ps1` (first runner, superseded, never run) | Created, outside the project | `AE5FE0DC34A7EE1BA7416F16F20BF1FAED3F70B032922543A81BC27C3D7D7F0F` |
 
 ## 15. Windows verification with REV5
+
+**Later version:** this section covers the files before the F-12 correction. The verification of the current files is in section 17.
 
 **Passed on 22 December 2026: 82 of 82 checks, exit code 0.** This was an offline verification. It is not a test against real Telegram. The operator's acceptance is recorded separately in section 16.
 
@@ -414,7 +425,7 @@ The runner in the `aebe205b9a0c` run was an older one for the original files, `6
 2. **The monitor covered Python processes only.**
 3. **`.env` and session files were compared by size and modified time,** not by content hashes.
 4. **The GUI smoke test was offline.** It does not show that the full window works.
-5. **Findings F-4, F-5 and F-6 are still open:** no local reset for a revoked session (F-4), only the link is removed if a session file is a link (F-5), and the reason for a credential failure is lost (F-6). Finding F-12 was found after this run and is also open, see section 12.
+5. **Findings F-4, F-5 and F-6 are still open:** no local reset for a revoked session (F-4), only the link is removed if a session file is a link (F-5), and the reason for a credential failure is lost (F-6). Finding F-12 was found after this run. It was closed on 24 December 2026, see sections 12 and 17.
 6. The remaining limitations in section 12 still apply. No part of the application calls the service yet.
 
 ## 16. Operator acceptance
@@ -426,6 +437,73 @@ The runner in the `aebe205b9a0c` run was an older one for the original files, `6
 - This is **not** production validation. No real Telegram connection, login or logout has been tested.
 - Findings F-4, F-5 and F-6 remain open, and all limitations in this report still apply.
 - Finding F-12 was found after this acceptance. It is open and must be corrected and tested before application integration.
+
+**Update of 24 December 2026:** the last point is history. F-12 has been corrected, verified on Windows and closed, see section 17. The other points still apply.
+
+## 17. Closure of F-12: Windows verification with REV6 and acceptance
+
+**F-12 is closed. The operator accepted the correction on 24 December 2026, based on the Windows run `7c791daf8306`.** The full record of the correction and its tests is in `PHASE7_3_C2_2_3_B_F12_CORRECTION_IMPLEMENTATION_REPORT.md`.
+
+### What was corrected
+
+`_flood_waits_raised()` now keeps a caller's change in both conditions:
+
+- **Condition A:** the caller's value is saved again when another overlapping check starts.
+- **Condition B:** the service uses its own marker instead of a plain 0, so it can tell the caller's explicit 0 from its own.
+
+26 test cases were added, which gives 220 in the focused file.
+
+### Current files
+
+| File | SHA-256 |
+|---|---|
+| `src/udemy_common/telegram_auth_service.py` | `9C6B775AE2103D0E850AE47F80E04669DCE9BD3F1A10E89E760B375A310D7294` |
+| `tests/test_phase7_3_component2_2_3_b_auth_service.py` | `A54335E40BFE1DFFFCBFD97248AE06AEE72EAED9AC03CCC6A0EB39E4EA846DA0` |
+
+### Run
+
+| Item | Value |
+|---|---|
+| Runner, stored outside the repository | `C2_2_3_B_CORRECTION_WINDOWS_VERIFICATION_SAFE_RUNNER_REV6.ps1` |
+| Runner SHA-256 | `58BCD111D9FA7609BBF20665551780E82E47BCDF8EF3233B461660DE2248AEFF` |
+| Run ID | `7c791daf8306` |
+| Time | 23 December 2026, 18:53:51 to 19:05:41 IST |
+| Result | 82 checks passed, 0 failed, exit code 0 |
+| Log, stored outside the repository | `C2_2_3_B_CORRECTION_WINDOWS_VERIFICATION_RUN_20261223_185351_7c791daf8306.log` |
+| Log SHA-256 | `C52BAA6A3F27A736C1C81A826E1D4BC3CB1F9785CDB12EFE84699F5A8D2994A8` |
+| Environment | Windows 11 build 10.0.26300, Windows PowerShell 5.1.26100.10248, Python 3.12.10 64-bit, pytest 9.2.0, Telethon 1.45.0, not administrator |
+
+### Results
+
+| Check | Result |
+|---|---|
+| Runner checks | 82 of 82 passed, exit code 0 |
+| Focused C2.2.3-B tests | 220 of 220 passed |
+| Full suite | 1092 of 1092 passed, none skipped |
+| Other focused groups, three smoke checks and the secret scan | Passed |
+| Monitored opens of the real `.env`, DPAPI and session files | 0 |
+| 14 implementation files, 5 protected baselines and Git state | Unchanged |
+
+Linux implementation testing came first and is separate: 220 of 220 focused tests, and 1089 of 1092 in the full suite with the same 3 Linux-only failures as in section 6. It is not Windows evidence.
+
+REV6 is REV5 with four changed values: two file hashes and two test counts.
+
+### Limitations of the F-12 closure
+
+1. **The setting is 0 but counts as true during a health check.** `flood_sleep_threshold` is numerically zero but truthy while a check runs. Callers must compare it numerically and must not test its truthiness.
+2. **Overlapping checks through a Telethon client and its `takeout()` wrapper are not supported.**
+3. **Concurrency support is limited to tasks on the same event loop.** Multi-thread safety is not claimed.
+4. **Real Telegram login, logout and live network behavior were not tested.** REV6 did not monitor network traffic.
+5. **The GUI smoke test ran in offline test mode,** because PySide6 was not installed. It did not verify the visible window.
+6. **Runner documentation mismatch:** the REV6 synopsis still names only F-1, F-2 and F-3 and omits F-12. This is a traceability mismatch in the runner's description, not a failed verification check. The runner checked the hashes and test counts of the F-12 correction.
+7. **The credential and session monitoring covers only Python processes that loaded the audit hook.** `.env` and session files were compared by size and modified time, not by reading their contents.
+
+### Still open
+
+- Findings **F-4, F-5 and F-6 remain open.**
+- The `_UNCLOSED` thread-safety observation **remains open and unverified.** Closing F-12 does not close it.
+- C2.2.3-B is **not integrated** into the application, and C2.2.3-C is **not authorized and not started.**
+- This closure is not production validation.
 
 ## Appendix A. Git status at preflight
 
