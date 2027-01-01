@@ -106,8 +106,12 @@ as private files.
   than 99 numbers are missing between them, it reads only the messages after the 100th missing number, counted
   back from the newest message. Later runs do not make up for that. New messages are always collected.
 - It is **not** tested with the real Telegram yet. Telegram itself could call an existing message deleted.
-- The computer's clock may differ from Telegram's time by at most 60 seconds. Otherwise nothing is read
-  (`wrong_clock`), because the first seven days and all waits depend on it.
+- The computer's clock may differ from Telegram's time by at most 60 seconds. This is checked before each request,
+  after its answer, and again for the time that is saved with the messages. Otherwise the run ends and this answer
+  is not saved (`wrong_clock`), because the first seven days and all saved times depend on the clock.
+- If Telegram asks the program to wait, the end of the wait is saved with the computer's clock. Setting the clock
+  back can make the wait longer than Telegram asked for: the program cannot know how much of it is over, so the
+  whole wait can begin again. Setting the clock forward can end it early. Telegram can then ask for a new wait.
 - A message whose content exists only in Telegram's new rich form is recorded as unreadable.
 
 ## Migrations and backups

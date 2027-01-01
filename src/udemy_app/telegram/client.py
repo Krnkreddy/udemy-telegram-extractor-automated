@@ -187,6 +187,10 @@ class TelethonGateway:
     def messages(self, channel: Channel, ids: Sequence[int]) -> Page:
         return _page(self._by_number(channel, ids), after=None)
 
+    def check_time(self, moment: datetime) -> None:
+        if self._time is None or abs(self._deviation(moment)) > CLOCK_TOLERANCE:
+            raise WrongClock
+
     # Requests
 
     def _known_channel(self, number: int) -> Any:
@@ -275,7 +279,17 @@ class TelethonGateway:
                 if not self._client.is_connected():
                     await self._client.connect()
                 await self._check_clock()
-                return await self._client(request)
+                try:
+                    answer = await self._client(request)
+                except Exception as error:
+                    # After these problems the collector can save a failed attempt with its time. All others,
+                    # above all a rate limit, must reach it in any case.
+                    problem = _translated(error)
+                    if isinstance(problem, IncompleteAnswer) or not isinstance(problem, GatewayError):
+                        await self._check_clock()
+                    raise
+                await self._check_clock()  # the clock can change while the program waits for the answer
+                return answer
         except GatewayError as error:
             return error
         except asyncio.CancelledError:
@@ -289,17 +303,21 @@ class TelethonGateway:
         return translated
 
     async def _check_clock(self) -> None:
-        """All saved times come from the computer's clock. If it is wrong, nothing may be read or saved."""
-        if self._time is None or abs(self._deviation()) > CLOCK_TOLERANCE:
+        """
+        All saved times come from the computer's clock. If it is wrong, nothing may be read or saved.
+
+        Telegram is asked only if the clock seems to have changed since its time was last received.
+        """
+        if self._time is None or abs(self._deviation(self._clock())) > CLOCK_TOLERANCE:
             config = await self._client(functions.help.GetConfigRequest())
             self._time = config.date, self._monotonic()
-            if abs(self._deviation()) > CLOCK_TOLERANCE:
+            if abs(self._deviation(self._clock())) > CLOCK_TOLERANCE:
                 self._time = None
                 raise WrongClock
 
-    def _deviation(self) -> timedelta:
+    def _deviation(self, moment: datetime) -> timedelta:
         date, received = self._time
-        return self._clock() - date - timedelta(seconds=self._monotonic() - received)
+        return moment - date - timedelta(seconds=self._monotonic() - received)
 
     async def _disconnect(self) -> None:
         with suppress(Exception):

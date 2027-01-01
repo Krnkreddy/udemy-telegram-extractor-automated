@@ -469,13 +469,56 @@ def test_wait_that_was_saved_with_a_wrong_clock_ends(database, clock, path, ahea
     clock.advance(ahead)
     save_wait(database, Request.HISTORY, clock.now + timedelta(seconds=100), clock=clock)
     clock.now = right
-    until = right + timedelta(seconds=100)  # the whole wait, but not more
+    until = right + timedelta(seconds=100)  # the whole wait begins again
     assert waiting_until(database, Request.HISTORY, clock=clock) == until
     clock.advance(99)
     with Database.open(path) as again:  # after a new start of the program
         assert waiting_until(again, Request.HISTORY, clock=clock) == until
     clock.advance(1)
     assert waiting_until(database, Request.HISTORY, clock=clock) is None
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["same process", "new start"])
+@pytest.mark.parametrize(("ahead", "elapsed", "altogether"), [
+    pytest.param(3600, 500, 1100, id="the whole wait begins again"),
+    pytest.param(3650 * 86400, 500, 1100, id="ten years ahead"),
+    pytest.param(501, 500, 1100, id="saved one second after now"),
+    pytest.param(500, 500, 1100, id="saved at this moment"),
+    pytest.param(499, 500, 1099, id="only its end is moved"),
+    pytest.param(30, 500, 630, id="a small correction"),
+    pytest.param(0, 500, 600, id="no correction"),
+    pytest.param(-300, 200, 300, id="clock set forward: ends early"),
+])
+def test_wait_of_600_seconds_after_the_clock_was_corrected(
+    database, clock, path, ahead, elapsed, altogether, restart
+):
+    """Nobody can know how much of the wait is over. So it can take longer than Telegram asked for."""
+    begin = clock.now
+    clock.advance(ahead)
+    save_wait(database, Request.HISTORY, clock.now + timedelta(seconds=600), clock=clock)
+    clock.now = begin + timedelta(seconds=elapsed)
+    until = begin + timedelta(seconds=altogether)
+
+    def ask():
+        if not restart:
+            return waiting_until(database, Request.HISTORY, clock=clock)
+        with Database.open(path) as again:
+            return waiting_until(again, Request.HISTORY, clock=clock)
+
+    assert ask() == until
+    clock.now = until - timedelta(seconds=1)
+    assert ask() == until  # asking again does not make it longer
+    clock.now = until
+    assert ask() is None
+
+
+def test_each_correction_backwards_begins_the_wait_again(database, clock):
+    save_wait(database, Request.HISTORY, clock.now + timedelta(seconds=600), clock=clock)
+    for _ in range(3):
+        clock.advance(500)
+        assert waiting_until(database, Request.HISTORY, clock=clock) == clock.now + timedelta(seconds=100)
+        clock.advance(-86400)
+        assert waiting_until(database, Request.HISTORY, clock=clock) == clock.now + timedelta(seconds=600)
 
 
 def test_new_wait_replaces_one_from_a_wrong_clock(database, clock):

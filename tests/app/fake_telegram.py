@@ -67,6 +67,9 @@ class FakeTelegram:
         entries = [e for e in self.history[channel.telegram_id].values() if isinstance(e, Message) and e.posted_at]
         return max((e.id for e in entries if e.posted_at < moment), default=0)
 
+    def check_time(self, moment):
+        """The simulated time is always right."""
+
     def messages(self, channel, ids):
         self._request("messages", channel.telegram_id, *ids)
         return self._page(channel, ids, None)

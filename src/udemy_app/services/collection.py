@@ -193,7 +193,12 @@ def save_wait(database: Database, request: Request, until: datetime, *, clock: C
 
 
 def waiting_until(database: Database, request: Request, *, clock: Clock = utc_now) -> datetime | None:
-    """The end of a wait that is not over yet. It is never longer than Telegram asked for."""
+    """
+    The end of a wait that is not over yet.
+
+    If the clock was set back after the wait was saved, the wait can take longer altogether than Telegram
+    asked for. See ``_move_waits_from_the_future``.
+    """
     now = clock()
     if database.query("SELECT 1 FROM telegram_waits WHERE recorded_at > ?", (to_text(now),)):
         with database.transaction() as connection:
@@ -208,7 +213,9 @@ def _move_waits_from_the_future(connection: sqlite3.Connection, now: datetime) -
     """
     A wait that was recorded later than now shows that the clock was changed.
 
-    Its end means nothing then, but its length is still right. So the whole wait begins again now.
+    Its end means nothing then, but its length is still right. How much of it is over already cannot be
+    known, above all after a new start of the program. So the whole wait begins again now: it can take
+    longer than Telegram asked for, but it does not end too early because of this.
     """
     rows = connection.execute(
         "SELECT request, wait_until, recorded_at FROM telegram_waits WHERE recorded_at > ?", (to_text(now),)

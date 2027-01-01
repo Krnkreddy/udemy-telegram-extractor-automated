@@ -21,9 +21,11 @@ from telethon.sessions import StringSession  # noqa: E402
 from telethon.tl import functions, types  # noqa: E402
 
 from fake_telethon import FOLDER, NOW, ONE, SECRET_HASH, TWO, FakeServer, post, service  # noqa: E402
+from udemy_app.clock import to_text  # noqa: E402
 from udemy_app.domain.extraction import extract_links  # noqa: E402
 from udemy_app.domain.telegram import Button, Channel, TextLink  # noqa: E402
-from udemy_app.services import collector  # noqa: E402
+from udemy_app.errors import DatabaseBusy  # noqa: E402
+from udemy_app.services import collection, collector  # noqa: E402
 from udemy_app.services.channels import add_channel, list_channels  # noqa: E402
 from udemy_app.services.collection import MAX_FAILURES, RETRY_AFTER, Request, waiting_until  # noqa: E402
 from udemy_app.services.collector import collect  # noqa: E402
@@ -31,7 +33,7 @@ from udemy_app.telegram import client as client_module  # noqa: E402
 from udemy_app.telegram.client import CLOCK_TOLERANCE, TelethonGateway  # noqa: E402
 from udemy_app.telegram.gateway import (  # noqa: E402
     AccountLimited, ApiIdRefused, ChannelUnavailable, ConnectionLost, GatewayError, IncompleteAnswer, NotSignedIn,
-    RateLimited,
+    RateLimited, WrongClock,
 )
 
 WEEK = timedelta(days=7)
@@ -1166,13 +1168,23 @@ def test_small_difference_is_accepted(run, channel, world, wrong_by):
     assert outcomes(run()) == CAUGHT_UP
 
 
-@pytest.mark.parametrize("wrong_by", [timedelta(days=9), -timedelta(days=9)])
+TEN_YEARS = timedelta(days=3650)
+
+
+def saved_with(database, moment):
+    """Tables with a time from the day of ``moment``. The start and the end of a run itself do not count."""
+    day = to_text(moment)[:10]
+    tables = [name for name, in values(database, "SELECT name FROM sqlite_master WHERE type = 'table'")]
+    return [t for t in tables if t != "runs" and day in str(values(database, f'SELECT * FROM "{t}"'))]
+
+
+@pytest.mark.parametrize("wrong_by", [timedelta(days=9), -timedelta(days=9), TEN_YEARS, -TEN_YEARS])
 def test_clock_that_changes_during_a_run(database, server, run, channel, world, monkeypatch, wrong_by):
     monkeypatch.setattr(collector, "PAGE_SIZE", 3)
     two_channels(channel)
     run()
     expected, requests = everything(database), len(server.requests)
-    for number in range(1, requests):
+    for number in range(1, requests + 1):  # also while the program waits for the last answer
         with database.transaction() as connection:
             for table in ("discoveries", "jobs", "links", "messages", "collection_results", "channel_progress", "runs"):
                 connection.execute(f"DELETE FROM {table}")
@@ -1184,11 +1196,368 @@ def test_clock_that_changes_during_a_run(database, server, run, channel, world, 
 
         server.before, server.now, world.since_start = before, NOW, 0.0
         assert run().reason == "wrong_clock"
+        assert server.names()[number:] == ([] if number == 1 else ["GetConfig"])  # the first one is such a request
+        assert saved_with(database, NOW + wrong_by) == []
         server.before, world.wrong_by = None, timedelta()
         assert run().outcome == "completed"
-        # A clock that is behind can only make the first collection longer.
-        assert set(expected[0]) <= set(everything(database)[0])
-        assert [row[2] for row in everything(database)[3]] == [15, 4]
+        assert everything(database) == expected, number
+
+
+@pytest.mark.parametrize("wrong_by", [timedelta(days=9), TEN_YEARS, -TEN_YEARS])
+def test_clock_that_changes_during_the_last_request(database, server, run, channel, world, wrong_by):
+    """The messages of this answer are not saved, and neither is the position."""
+    channel(post(1), post(2), post(4))
+    run()
+    server.post(ONE, post(5, days=0), post(7, days=0))
+    before = everything(database)
+    server.requests.clear()
+
+    def jump(request):
+        if type(request).__name__ == "GetMessagesRequest":
+            world.wrong_by = wrong_by
+
+    server.before = jump
+    report = run()
+    assert (report.outcome, report.reason, outcomes(report)) == (
+        "failed", "wrong_clock", [(ONE.telegram_id, "failed", "wrong_clock")],
+    )
+    assert server.names() == ["GetConfig", "ResolveUsername", "GetHistory", "GetMessages", "GetConfig"]
+    assert everything(database) == before and position(database) == 4
+    assert saved_with(database, NOW + wrong_by) == []
+    server.before, world.wrong_by = None, timedelta()
+    assert outcomes(run()) == CAUGHT_UP
+    assert saved_messages(database) == [1, 2, 4, 5, 7] and position(database) == 7
+
+
+def dump(database):
+    """Everything that is saved, except the runs themselves and their results."""
+    tables = [name for name, in values(database, "SELECT name FROM sqlite_master WHERE type = 'table'")]
+    return {t: values(database, f'SELECT * FROM "{t}"') for t in tables if t not in ("runs", "collection_results")}
+
+
+def clear(database, server, world):
+    with database.transaction() as connection:
+        for table in ("discoveries", "jobs", "links", "messages", "message_issues", "collection_results",
+                      "channel_progress", "runs", "settings", "telegram_waits"):
+            connection.execute(f"DELETE FROM {table}")
+    server.requests.clear()
+    server.now, world.since_start, world.wrong_by = NOW, 0.0, timedelta()
+
+
+@pytest.mark.parametrize("wrong_by", [timedelta(days=9), -timedelta(days=9), TEN_YEARS])
+@pytest.mark.parametrize("returns", ["newest_page", "next_page"])
+def test_clock_that_changes_after_the_last_check_of_an_answer(
+    database, server, run, channel, world, monkeypatch, returns, wrong_by
+):
+    """The gateway has checked the clock and returned the page. Then the clock changes, before the page is saved."""
+    monkeypatch.setattr(collector, "PAGE_SIZE", 3)
+    channel(post(1), post(2), post(4))
+    run()
+    server.post(ONE, *(post(n, days=0) for n in range(5, 14) if n != 9), service(14, days=0))
+    server.post(ONE, post(4, f"{FOLDER}edited", edit_date=NOW))
+    before = dump(database)
+    original = getattr(TelethonGateway, returns)
+    pages = []
+
+    def jump(self, *details):
+        pages.append(original(self, *details))
+        world.wrong_by = wrong_by
+        return pages[-1]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(TelethonGateway, returns, jump)
+        report = run()
+    assert pages[0].messages and (report.outcome, report.reason) == ("failed", "wrong_clock")
+    after = dump(database)
+    assert after == before  # no message, no link, no edit and no new position
+    assert saved_with(database, NOW + wrong_by) == [] and position(database) == 4
+    world.wrong_by = timedelta()
+    assert outcomes(run()) == CAUGHT_UP
+    assert saved_messages(database) == [1, 2, 4, 5, 6, 7, 8, 10, 11, 12, 13] and position(database) == 14
+
+
+@pytest.mark.parametrize("once", [False, True], ids=["stays wrong", "wrong only once"])
+@pytest.mark.parametrize("wrong_by", [timedelta(days=9), -timedelta(days=9), TEN_YEARS])
+@pytest.mark.parametrize("first", [True, False], ids=["first collection", "later run"])
+def test_clock_that_changes_before_any_reading_of_it(
+    database, server, channel, world, monkeypatch, first, wrong_by, once
+):
+    """
+    The program knows the clock only from reading it. So this tries every moment at which a change can matter,
+    also those between the check of an answer and saving it.
+    """
+    monkeypatch.setattr(collector, "PAGE_SIZE", 3)
+    two_channels(channel)
+    channel(channel=Channel(TWO.telegram_id - 1, "empty", "Empty"))
+    server.post(ONE, post(13, "", rich_message=types.RichMessage([], [], [])))
+    reads, hit = [0], [0]
+
+    def clock():
+        reads[0] += 1
+        wrong = reads[0] == hit[0] or (hit[0] and reads[0] > hit[0] and not once)
+        return server.now + (wrong_by if wrong else timedelta())
+
+    def run(number=0):
+        reads[0], hit[0] = 0, number
+        with TelethonGateway(server.client(), clock=clock, monotonic=lambda: world.since_start) as gateway:
+            return collect(database, gateway, clock=clock, sleep=world.sleep)
+
+    def prepare():
+        clear(database, server, world)
+        for number in (16, 17, 18, 19):
+            server.history[ONE.telegram_id].pop(number, None)
+        if not first:
+            run()
+            world.advance(RETRY_AFTER.total_seconds())  # the unreadable message is tried again
+            server.post(ONE, *(post(number, days=0) for number in (16, 17, 18, 19)))
+        with database.transaction() as connection:
+            connection.execute("UPDATE channels SET title = 'Old'")  # so the new name is saved, too
+
+    prepare()
+    run()
+    total, expected, issues = reads[0], everything(database), planned(database)
+    assert total > 30 and [row[:2] for row in issues] == [(13, 1 if first else 2)]
+    reasons = set()
+    for number in range(1, total + 1):
+        prepare()
+        began = server.now, world.since_start
+        reasons.add(run(number).reason)
+        assert saved_with(database, NOW + wrong_by) == [], number
+        for saved in list_channels(database):  # never a position without its messages
+            last = saved.last_message_id or 0
+            assert saved_messages(database, saved.channel) == [
+                m for c, m, _ in expected[0] if c == saved.channel.telegram_id and m <= last
+            ], number
+        server.now, world.since_start = began
+        assert run().outcome == "completed"
+        assert everything(database) == expected, number
+        assert [row[:2] for row in planned(database)] in ([row[:2] for row in issues], [(13, 1)]), number
+    assert reasons == {None, "wrong_clock"}
+
+
+def test_clock_that_changes_while_the_database_is_busy(database, server, run, channel, world, monkeypatch):
+    """The page is saved in a second attempt. Its time is new, so it must be checked again."""
+    channel(post(1), post(2))
+    run()
+    server.post(ONE, post(3, days=0))
+    before = dump(database)
+    original = collector.save_page
+    attempts = []
+
+    def save(*details, **options):
+        attempts.append(details)
+        if len(attempts) == 1:
+            world.wrong_by = TEN_YEARS
+            raise DatabaseBusy("busy")
+        return original(*details, **options)
+
+    monkeypatch.setattr(collector, "save_page", save)
+    assert run().reason == "wrong_clock" and len(attempts) == 2
+    assert dump(database) == before
+    world.wrong_by = timedelta()
+    assert outcomes(run()) == CAUGHT_UP and saved_messages(database) == [1, 2, 3]
+
+
+def test_clock_that_changes_while_a_page_is_being_saved(database, server, run, channel, world, monkeypatch):
+    """The time was checked and is used for the whole page. A later change cannot reach it."""
+    channel(post(1), post(2))
+    run()
+    server.post(ONE, post(3, days=0))
+    original = collection.add_message
+
+    def add(*details, **options):
+        world.wrong_by = TEN_YEARS
+        return original(*details, **options)
+
+    monkeypatch.setattr(collection, "add_message", add)
+    assert run().reason == "wrong_clock"  # found at the end of the channel
+    assert saved_messages(database) == [1, 2, 3] and position(database) == 3
+    assert saved_with(database, NOW + TEN_YEARS) == []
+    world.wrong_by = timedelta()
+    assert outcomes(run()) == CAUGHT_UP
+
+
+def test_time_is_checked_without_a_request(gateway, server, world):
+    server.add(ONE, post(1))
+    with pytest.raises(WrongClock):
+        gateway.check_time(NOW)  # Telegram's time is not known yet
+    gateway.find_channel(ONE)
+    asked = len(server.requests)
+    for seconds in (0, 60, -60):
+        gateway.check_time(NOW + timedelta(seconds=seconds))
+    for seconds in (61, -61, 3650 * 86400):
+        with pytest.raises(WrongClock):
+            gateway.check_time(NOW + timedelta(seconds=seconds))
+    world.advance(100)
+    gateway.check_time(NOW + timedelta(seconds=100))
+    with pytest.raises(WrongClock):
+        gateway.check_time(NOW)  # an old time does not pass either
+    assert len(server.requests) == asked
+
+
+def planned(database):
+    return values(database, "SELECT telegram_message_id, failure_count, next_attempt_at FROM message_issues")
+
+
+def test_clock_ten_years_ahead_plans_no_attempt_in_ten_years(database, server, run, channel, world):
+    """During every request of the first run."""
+    unreadable = post(2, "", rich_message=types.RichMessage([], [], []))
+    channel(post(1), unreadable, post(4))
+    run()
+    requests = len(server.requests)
+    for number in range(1, requests + 1):
+        with database.transaction() as connection:
+            for table in ("discoveries", "jobs", "links", "messages", "message_issues", "collection_results",
+                          "channel_progress", "runs", "settings"):
+                connection.execute(f"DELETE FROM {table}")
+        server.requests.clear()
+
+        def jump(_request, number=number):
+            if len(server.requests) == number:
+                world.wrong_by = TEN_YEARS
+
+        server.before = jump
+        assert run().reason == "wrong_clock" and planned(database) == []
+        server.before, world.wrong_by = None, timedelta()
+        assert outcomes(run()) == CAUGHT_UP
+        (message, failures, later), = planned(database)
+        assert (message, failures) == (2, 1)
+        assert world.clock() < datetime.fromisoformat(later) <= world.clock() + RETRY_AFTER
+
+
+@pytest.mark.parametrize("error", [
+    None, pytest.param("MessageIdsEmptyError", id="incomplete"), pytest.param(ZeroDivisionError, id="unknown"),
+])
+def test_clock_ten_years_ahead_while_an_unreadable_message_is_tried_again(
+    database, server, run, channel, world, error
+):
+    """A failed attempt is saved with its time, too."""
+    channel(post(1), post(2, "", rich_message=types.RichMessage([], [], [])), *(post(n) for n in range(3, 104)))
+    run()
+    before = planned(database)
+    world.advance(RETRY_AFTER.total_seconds())
+    asked = []
+
+    def jump(request):
+        if isinstance(request, functions.channels.GetMessagesRequest):
+            asked.append(request)
+            if len(asked) == (5 if error == "MessageIdsEmptyError" else 1):  # the last attempt
+                world.wrong_by = TEN_YEARS
+            if error:
+                raise rpc(error)() if isinstance(error, str) else error()
+
+    server.before = jump
+    assert run().reason == "wrong_clock" and planned(database) == before
+    server.before, world.wrong_by = None, timedelta()
+    run()
+    (message, failures, later), = planned(database)
+    assert (message, failures) == (2, 2)
+    assert world.clock() < datetime.fromisoformat(later) <= world.clock() + RETRY_AFTER
+
+
+@pytest.mark.parametrize("where", ["GetConfig", "ResolveUsername", "GetHistory"])
+def test_rate_limit_is_kept_although_the_clock_changes(database, server, run, channel, world, where):
+    """The wait of 600 seconds is never lost. But 500 seconds of it count twice after the correction."""
+    channel(post(1))
+
+    def limit(request):
+        if type(request).__name__ == f"{where}Request":
+            world.wrong_by = TEN_YEARS
+            raise rpc("FloodWaitError", capture=600)()
+
+    server.before = limit
+    assert run().reason == "rate_limited"
+    begin = server.now
+    server.before, world.wrong_by = None, timedelta()
+    world.advance(500)
+    server.requests.clear()
+    for _ in range(2):
+        report = run()
+        assert (report.reason, report.wait_until) == ("rate_limited", begin + timedelta(seconds=1100))
+        world.advance(599)
+        assert run().reason == "rate_limited" and server.requests == []
+        world.advance(-599)
+    world.advance(600)
+    assert outcomes(run()) == CAUGHT_UP
+
+
+@pytest.mark.parametrize("once", [False, True], ids=["stays wrong", "wrong only once"])
+def test_wait_keeps_its_length_if_the_clock_changes_while_it_is_saved(database, server, channel, world, once):
+    """The end and the beginning of the wait must come from the same reading of the clock."""
+    channel(post(1))
+    reads, hit = [0], [0]
+
+    def clock():
+        reads[0] += 1
+        wrong = reads[0] == hit[0] or (hit[0] and reads[0] > hit[0] and not once)
+        return server.now + (TEN_YEARS if wrong else timedelta())
+
+    def run(number=0):
+        reads[0], hit[0] = 0, number
+        with TelethonGateway(server.client(), clock=clock, monotonic=lambda: world.since_start) as gateway:
+            return collect(database, gateway, clock=clock, sleep=world.sleep)
+
+    kept = 0
+    for number in range(1, 30):
+        clear(database, server, world)
+        server.before = failing(rpc("FloodWaitError", capture=600)(), name="GetHistory")
+        if run(number).reason == "rate_limited":
+            kept += 1
+            server.before = None
+            left = run().wait_until - server.now
+            assert timedelta(seconds=590) < left <= timedelta(seconds=600), number
+            world.advance(600)
+            assert outcomes(run()) == CAUGHT_UP
+    assert kept > 15
+
+
+@pytest.mark.parametrize("wrong_by", [CLOCK_TOLERANCE, -CLOCK_TOLERANCE])
+def test_small_change_during_a_request_is_accepted(gateway, server, world, wrong_by):
+    server.add(ONE, post(1))
+
+    def change(_request):
+        world.wrong_by = wrong_by
+
+    gateway.find_channel(ONE)
+    server.before = change
+    assert gateway.newest_page(ONE, 100).ids == (1,)
+    assert server.names().count("GetConfig") == 1
+
+
+def test_computer_that_sleeps_during_a_request(gateway, server):
+    """The clock seems to jump, but Telegram's time agrees. So the answer is used."""
+    server.add(ONE, post(1))
+    gateway.find_channel(ONE)
+
+    def sleep(request):
+        if isinstance(request, functions.messages.GetHistoryRequest):
+            server.now += timedelta(hours=8)
+
+    server.before = sleep
+    assert gateway.newest_page(ONE, 100).ids == (1,)
+    assert server.names() == ["GetConfig", "ResolveUsername", "GetHistory", "GetConfig"]
+
+
+@pytest.mark.parametrize(("error", "expected"), [
+    (ConnectionError, ConnectionLost), (asyncio.CancelledError, ConnectionLost),
+    (KeyboardInterrupt, KeyboardInterrupt), ("FloodWaitError", RateLimited),
+])
+def test_answer_is_not_used_if_the_time_cannot_be_checked(gateway, server, world, error, expected):
+    server.add(ONE, post(1))
+    gateway.find_channel(ONE)
+
+    def before(request):
+        if isinstance(request, functions.messages.GetHistoryRequest):
+            world.wrong_by = TEN_YEARS
+        else:
+            raise rpc(error, capture=5)() if isinstance(error, str) else error()
+
+    server.before = before
+    with pytest.raises(expected):
+        gateway.newest_page(ONE, 100)
+    assert server.names()[-2:] == ["GetHistory", "GetConfig"]
+    server.before, world.wrong_by = None, timedelta()
+    assert gateway.newest_page(ONE, 100).ids == (1,)
 
 
 def test_sleeping_computer_is_no_wrong_clock(gateway, server, world):
