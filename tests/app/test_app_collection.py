@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from udemy_app.clock import to_text
 from udemy_app.domain.telegram import Button, Channel, Message, Page, TextLink
 from udemy_app.errors import DatabaseError, NotFound, SchemaOutdated
 from udemy_app.services import collection
@@ -459,6 +460,45 @@ def test_result_of_a_channel_that_failed_before_the_first_page(database, channel
         "SELECT after_message_id, through_message_id, outcome, reason FROM collection_results ORDER BY channel_id",
     ) == [(10, 10, "failed", "private"), (0, 0, "failed", "private")]
     assert [c.caught_up_at for c in list_channels(database)] == [None, None]
+
+
+@pytest.mark.parametrize("ahead", [1, 3600, 86400, 3650 * 86400])
+def test_wait_that_was_saved_with_a_wrong_clock_ends(database, clock, path, ahead):
+    """F-08: the clock was ahead, Telegram asked for 100 seconds, then the clock was corrected."""
+    right = clock.now
+    clock.advance(ahead)
+    save_wait(database, Request.HISTORY, clock.now + timedelta(seconds=100), clock=clock)
+    clock.now = right
+    until = right + timedelta(seconds=100)  # the whole wait, but not more
+    assert waiting_until(database, Request.HISTORY, clock=clock) == until
+    clock.advance(99)
+    with Database.open(path) as again:  # after a new start of the program
+        assert waiting_until(again, Request.HISTORY, clock=clock) == until
+    clock.advance(1)
+    assert waiting_until(database, Request.HISTORY, clock=clock) is None
+
+
+def test_new_wait_replaces_one_from_a_wrong_clock(database, clock):
+    right = clock.now
+    clock.advance(3650 * 86400)
+    save_wait(database, Request.HISTORY, clock.now + timedelta(seconds=10), clock=clock)
+    clock.now = right
+    save_wait(database, Request.HISTORY, right + timedelta(seconds=50), clock=clock)
+    assert waiting_until(database, Request.HISTORY, clock=clock) == right + timedelta(seconds=50)
+    save_wait(database, Request.HISTORY, right + timedelta(seconds=20), clock=clock)
+    assert waiting_until(database, Request.HISTORY, clock=clock) == right + timedelta(seconds=50)
+
+
+def test_wait_does_not_depend_on_the_time_zone(database, clock):
+    until = clock.now + timedelta(seconds=100)
+    save_wait(database, Request.HISTORY, until, clock=clock)
+    for hours in (-12, 5.5, 14):
+        def local(zone=timezone(timedelta(hours=hours))):
+            return clock.now.astimezone(zone)
+        assert waiting_until(database, Request.HISTORY, clock=local) == until
+    assert [tuple(r) for r in database.query("SELECT wait_until, recorded_at FROM telegram_waits")] == [
+        (to_text(until), to_text(clock.now)),
+    ]
 
 
 def test_waiting_time(database, clock):

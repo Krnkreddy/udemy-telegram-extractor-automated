@@ -1,12 +1,15 @@
 # Udemy and Telegram application: core and database
 
-Phase 1 of the daily-use application. It stores Telegram messages, their links, a processing queue
-and verified Udemy links in one local SQLite database.
+Phase 1 and parts of Phase 2 of the daily-use application. It stores Telegram messages, their links, a
+processing queue and verified Udemy links in one local SQLite database.
 
-It does **not** collect from Telegram, open a browser, show a window or run on a schedule. Those are
-later phases. The existing scripts (`main.py`, `enroll_now_extractor.py`) do not use it yet.
+It does **not** open a browser, show a window or run on a schedule. Those are later phases. The code that
+reads Telegram channels exists, but no command uses it yet, and there is no sign-in.
+The existing scripts (`main.py`, `enroll_now_extractor.py`) do not use the application.
 
-It needs Python 3.11 or newer and no other packages.
+It needs Python 3.11 or newer. The commands need no other packages. Only `telegram/client.py` needs
+Telethon, in exactly the version in `requirements-app.txt`: other versions keep the addresses of buttons
+elsewhere.
 
 ## Commands
 
@@ -55,7 +58,8 @@ it), `backups`, `logs` and `exports`. The last two are still empty in this phase
 | --- | --- |
 | `domain` | Rules without a database: statuses and addresses |
 | `storage` | Connection, transactions, schema, migrations, backup |
-| `services` | Discovery, queue and results, runs, settings |
+| `services` | Discovery, queue and results, runs, settings, channels, collection |
+| `telegram` | `gateway.py`: what the collector needs from Telegram. `client.py`: the same with Telethon |
 | `cli` | The commands |
 
 ## Statuses
@@ -91,6 +95,20 @@ The original address is always kept. A second, normalized form finds repeated li
 
 Addresses are stored as they were posted, including their parameters. Treat the database and its backups
 as private files.
+
+## Reading Telegram
+
+- Telegram's list of messages cannot show that one is missing. So `telegram/client.py` asks for every number
+  that the list leaves out before the reading position moves. A number without an answer is never skipped.
+- These extra requests are needed only where messages were deleted. If a number never gets an answer, its
+  channel stays at this place. Other channels continue.
+- Every run reads the newest 100 messages of a channel again, to find links that were added by an edit. If more
+  than 99 numbers are missing between them, it reads only the messages after the 100th missing number, counted
+  back from the newest message. Later runs do not make up for that. New messages are always collected.
+- It is **not** tested with the real Telegram yet. Telegram itself could call an existing message deleted.
+- The computer's clock may differ from Telegram's time by at most 60 seconds. Otherwise nothing is read
+  (`wrong_clock`), because the first seven days and all waits depend on it.
+- A message whose content exists only in Telegram's new rich form is recorded as unreadable.
 
 ## Migrations and backups
 
@@ -148,4 +166,5 @@ py -3.12 -m udemy_app --data-dir $data status
 py -3.12 -m pytest tests/app
 ```
 
-Run this from the root of the repository. The tests use only temporary folders and need `pytest`.
+Run this from the root of the repository. The tests use only temporary folders and need `pytest`. The tests of
+`telegram/client.py` also need Telethon and are skipped without it. None of them uses the network.

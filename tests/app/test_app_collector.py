@@ -2,6 +2,7 @@
 
 import errno
 import os
+import signal
 import socket
 import subprocess
 import threading
@@ -584,6 +585,23 @@ def test_long_rate_limits_end_the_run_and_are_remembered(
     assert saved_messages(database) == list(range(1, 10))
 
 
+def test_long_wait_that_was_saved_with_a_wrong_clock_does_not_block_later_runs(
+    database, run, channel, telegram, clock
+):
+    """F-08: ten years ahead during the rate limit, then corrected."""
+    channel(*(message(n) for n in range(1, 10)))
+    run()
+    telegram.history[-1][10] = message(10)
+    clock.advance(3650 * 86400)
+    telegram.before = failing(RateLimited(600), name="newest_page")
+    assert run().reason == "rate_limited"
+    clock.now = NOW + timedelta(hours=1)
+    assert run().wait_until == clock.now + timedelta(seconds=600)
+    clock.advance(600)
+    assert outcomes(run()) == CAUGHT_UP
+    assert saved_messages(database) == list(range(1, 11))
+
+
 def test_only_waits_for_collecting_count(database, run, channel, telegram, clock):
     channel(message(1))
     save_wait(database, Request.SIGN_IN, clock.now + timedelta(hours=1), clock=clock)
@@ -1009,11 +1027,13 @@ def test_second_collector_is_refused(database, run, channel, telegram, path, sta
     channel(message(1))
     lock = path.with_name("collector.lock")
     other = start_python(WORKER, "hold-lock", lock, stdin=subprocess.PIPE)
-    assert other.stdout.readline().strip() == b"locked"
+    word, number = other.stdout.readline().split()
+    assert word == b"locked"
     with pytest.raises(AlreadyCollecting):
         run()
     assert telegram.requests == [] and values(database, "SELECT * FROM runs") == []
-    other.kill()  # like a crash
+    # Like a crash. In a virtual environment on Windows, ``other`` is only a launcher that ends after the real process.
+    os.kill(int(number), signal.SIGTERM)
     other.wait(30)
     assert outcomes(run()) == CAUGHT_UP
 
