@@ -32,3 +32,13 @@ TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
 def check_transition(current: JobStatus, new: JobStatus) -> None:
     if new not in TRANSITIONS[current]:
         raise InvalidTransition(f"A job cannot change from {current} to {new}.")
+
+
+class SourceStatus(StrEnum):
+    """What the last check of a configured source found."""
+
+    UNCHECKED = "unchecked"
+    ACCESSIBLE = "accessible"
+    MEMBERSHIP_REQUIRED = "membership_required"
+    INACCESSIBLE = "inaccessible"
+    RESOLUTION_ERROR = "resolution_error"

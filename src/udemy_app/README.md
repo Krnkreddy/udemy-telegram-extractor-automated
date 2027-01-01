@@ -3,13 +3,14 @@
 Phase 1 and parts of Phase 2 of the daily-use application. It stores Telegram messages, their links, a
 processing queue and verified Udemy links in one local SQLite database.
 
-It does **not** open a browser, show a window or run on a schedule. Those are later phases. The code that
-reads Telegram channels exists, but no command uses it yet, and there is no sign-in.
+It does **not** open a browser, show a window or run on a schedule. Those are later phases. You can sign in
+to Telegram and check your channels, but no command collects messages yet.
+**None of this has been tested with the real Telegram.**
 The existing scripts (`main.py`, `enroll_now_extractor.py`) do not use the application.
 
-It needs Python 3.11 or newer. The commands need no other packages. Only `telegram/client.py` needs
-Telethon, in exactly the version in `requirements-app.txt`: other versions keep the addresses of buttons
-elsewhere.
+It needs Python 3.11 or newer. The commands for the database need no other packages. `login`, `logout` and
+`channels` need the packages in `requirements-app.txt`, in exactly these versions: other versions of Telethon
+keep the addresses of buttons elsewhere.
 
 ## Commands
 
@@ -33,8 +34,88 @@ py -3.12 -m udemy_app verify-backup "C:\full\path\to\backup.sqlite3"
 | `check` | Runs SQLite's integrity check, the reference check and the result check |
 | `backup` | Creates a new, checked backup |
 | `verify-backup` | Checks a backup and rehearses a restore in a temporary copy |
+| `login` | Signs in to Telegram and saves the sign-in encrypted. Only on Windows |
+| `logout` | Ends the session at Telegram, then deletes the saved sign-in |
+| `logout --local-only` | Deletes only the saved sign-in, after you type `DELETE`. Does not contact Telegram |
+| `channels check` | Checks at Telegram if each source can be read |
+| `channels find` | Shows the channels and groups that you have joined. Saves nothing |
+| `channels find --source NAME` | The same, and then you choose the channel of one source |
 
-The exit code is 0 for success, 1 for an error and 2 for wrong usage. Only `init` creates a database.
+The exit code is 0 for success, 1 for an error and 2 for wrong usage. `channels check` gives 0 only if **every**
+source was checked and is accessible. Only `init` creates a database.
+
+## Sign in to Telegram
+
+Only `login`, `logout` and `channels` contact Telegram. Run them yourself in a terminal window: they ask
+questions there. Never give your code or password to anybody, also not in a chat.
+
+```powershell
+py -3.12 -m pip install -r requirements-app.txt
+$env:PYTHONPATH = "src"
+py -3.12 -m udemy_app init
+py -3.12 -m udemy_app login
+py -3.12 -m udemy_app channels check
+```
+
+1. **API ID and hash.** They are read from the environment (`TG_API_ID` and `TG_API_HASH`) or from the file
+   `.env` in the root of the repository, like in the existing scripts. They are never stored or shown.
+2. **Questions.** `login` asks for the phone number with country code, for the code from Telegram, and for the
+   two-step password if the account has one. The password stays invisible. There is no sign-in by QR code.
+3. **Result.** In Telegram under *Settings > Devices* the session is called `UdemyTelegram`.
+
+**What is saved:** one file, `telegram\session.dpapi` in the data folder. It holds the session and the access
+values of your sources. Windows encrypts it for your Windows user (DPAPI). There is no other copy: not in the
+database, not in backups, not in logs. Phone number, code and password are not saved.
+
+**What this does not protect from:** programs that run as the same Windows user can decrypt the file, as you can.
+Whoever has the session can use your Telegram account.
+
+- Without DPAPI, for example on Linux, `login` refuses before it asks anything. Nothing is saved unencrypted.
+- If the sign-in cannot be saved, or an answer of Telegram gets lost, the program asks Telegram to end the new
+  session again. If Telegram does not confirm that, the message tells you to end it under *Settings > Devices*.
+  After a power failure in this moment, look there too.
+- `logout` deletes the file only if Telegram confirms the end, or says that the session does not exist any more.
+  In all other cases the file stays, so that you can try again.
+- `logout --local-only` is for a file that cannot be used any more. The session itself stays active until you end
+  it under *Settings > Devices*.
+- If Telegram asks the program to wait, the time is saved, and nothing is sent before it is over.
+- A code that Telegram sends by email or as a missed call is not supported.
+
+## Sources
+
+`init` configures these six sources: `@Free_open_source_knowledge_group`, `@coursefolder`, `@Udemy4U`, `@Udemy4`,
+`@discudemy_com` and `@udemyzap`. A source can be a public channel, or a private channel or group that you have
+already joined. The program **never** joins one, asks for a membership or uses an invitation.
+
+`channels check` looks for each source in this order:
+
+1. by the number of the channel and the saved access value. This works after a change of the name
+2. by its exact public name. If the number is already known, the channel must have this number
+3. in your own list of chats, by number or exact public name. Other chats are neither shown nor saved
+
+A title is never enough. To see if a channel can be read, the program asks for its newest message and throws the
+answer away.
+
+| Status | Meaning |
+| --- | --- |
+| `unchecked` | Not checked since the last sign-in or sign-out |
+| `accessible` | Messages could be read. It also says if you are not a member |
+| `membership required` | The channel is private. Telegram answers the same if you were removed from it |
+| `inaccessible` | You are banned, the access is refused, or it is an old basic group |
+| `resolution error` | Not found, the name belongs to another channel, a duplicate, or no clear answer |
+
+`status` shows the last results with their times, without contacting Telegram. If a check ends early, for example
+because Telegram asks to wait, the other sources are shown as `NOT CHECKED in this run`.
+
+After a new sign-in every source is `unchecked`, because Telegram gives other access values to it. The numbers of
+the channels stay valid.
+
+`channels find --source NAME` is for a private channel without a public name, or for a source whose name does not
+lead to its channel any more. You choose the channel by its place in the list. A name that does not exist yet adds
+a source after you type `ADD`. It is only a label and must not begin with `@`. Names are the same in upper and
+lower case. In PowerShell, write names with `@` in quotes: `"@coursefolder"`.
+
+Old basic groups are not supported. In Telegram, such a group can be changed into a supergroup by its owner.
 
 ## Data folder
 
@@ -50,7 +131,8 @@ folder. On Windows, network paths (`\\server\...`, also with mixed slashes), lin
 drives that Windows reports as network drives are refused, because SQLite's write mode needs a local disk.
 
 The folder holds `udemy_telegram.sqlite3` (while in use also `-wal` and `-shm` files, which belong to
-it), `backups`, `logs` and `exports`. The last two are still empty in this phase.
+it), `backups`, `logs` and `exports`. The last two are still empty in this phase. `telegram` exists only after a
+sign-in. The empty file `collector.lock` makes sure that only one command uses Telegram at a time.
 
 ## Structure
 
@@ -58,8 +140,8 @@ it), `backups`, `logs` and `exports`. The last two are still empty in this phase
 | --- | --- |
 | `domain` | Rules without a database: statuses and addresses |
 | `storage` | Connection, transactions, schema, migrations, backup |
-| `services` | Discovery, queue and results, runs, settings, channels, collection |
-| `telegram` | `gateway.py`: what the collector needs from Telegram. `client.py`: the same with Telethon |
+| `services` | Discovery, queue and results, runs, settings, sources, channels, collection |
+| `telegram` | `gateway.py`: what the collector needs from Telegram. `client.py`: the same with Telethon. `credentials.py`, `session_store.py`, `sign_in.py`, `channel_finder.py`: see the sections above |
 | `cli` | The commands |
 
 ## Statuses
@@ -120,6 +202,9 @@ Each migration runs in one transaction. A published migration must never change:
 `storage/migrations.py`. A database from a newer version, from another program or with a different
 migration history is refused without a change.
 
+A migration cannot be undone in place. Before an update `init` makes a backup, and the earlier version of the
+application can still use that one.
+
 Backups are never deleted automatically.
 
 ## Restore a backup
@@ -171,4 +256,6 @@ py -3.12 -m pytest tests/app
 ```
 
 Run this from the root of the repository. The tests use only temporary folders and need `pytest`. The tests of
-`telegram/client.py` also need Telethon and are skipped without it. None of them uses the network.
+Telegram also need the packages in `requirements-app.txt` and are skipped without them. All their phone numbers,
+codes, passwords and sessions are invented, and none of them uses the network. Those of the real encryption run
+only on Windows.

@@ -24,6 +24,7 @@ from udemy_app.storage.database import Database
 from udemy_app.storage.migrations import MIGRATIONS, Migration
 
 VERSION_1 = MIGRATIONS[:1]
+VERSION_2 = MIGRATIONS[:2]  # test_app_sources.py has the tests of the later ones
 NEW_TABLES = {"channel_progress", "collection_results", "message_issues", "telegram_waits"}
 FOLDER = "https://coursefolder.net/"
 DAY = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -37,6 +38,11 @@ def content(database):
 
 def schema(database):
     return {tuple(row) for row in database.query("SELECT type, name, tbl_name, sql FROM sqlite_schema")}
+
+
+def version(path):
+    with closing(sqlite3.connect(path)) as connection:
+        return connection.execute("PRAGMA user_version").fetchone()[0]
 
 
 def values(database, sql):
@@ -66,7 +72,7 @@ def fill(path, clock):
 # Migration 2
 
 def test_migration_1_is_frozen_and_2_comes_after_it():
-    assert [m.version for m in MIGRATIONS] == [1, 2]
+    assert [m.version for m in MIGRATIONS][:2] == [1, 2]
     assert MIGRATIONS[0].checksum == "262c36398829a686be4a28a7f19d3aff54fb410bc5f7f5be6a505efedf7c7874"
 
 
@@ -75,7 +81,7 @@ def test_upgrade_keeps_every_row_and_adds_only_the_planned_objects(path, tmp_pat
     assert all(rows.values()), "every version 1 table must hold data"
     with pytest.raises(SchemaOutdated):
         Database.open(path)
-    database, saved = initialize_safely(path, tmp_path / "backups", clock=clock)
+    database, saved = initialize_safely(path, tmp_path / "backups", clock=clock, migrations=VERSION_2)
     with database:
         after = content(database)
         assert after.pop("schema_migrations")[:1] == rows.pop("schema_migrations")
@@ -86,7 +92,7 @@ def test_upgrade_keeps_every_row_and_adds_only_the_planned_objects(path, tmp_pat
         assert added == {("table", name) for name in NEW_TABLES} | {
             ("index", "message_issues_due"), ("trigger", "channel_progress_never_goes_back"),
         }
-        assert database.schema_version() == 2 and database.problems() == []
+        assert database.schema_version(VERSION_2) == 2 and database.problems() == []
     assert (saved.schema_version, saved.counts["links"], saved.counts["job_results"]) == (1, 3, 1)
 
 
@@ -112,7 +118,7 @@ def test_backup_of_version_1_stays_usable(path, tmp_path, clock):
     database, saved = initialize_safely(path, tmp_path / "backups", clock=clock)
     database.close()
     assert validate_backup(saved.path).schema_version == 1
-    assert rehearse_restore(saved.path).schema_version == 2
+    assert rehearse_restore(saved.path).schema_version == MIGRATIONS[-1].version
     with Database.initialize(saved.path) as restored:
         assert content(restored)["links"] == rows["links"]
 
@@ -125,8 +131,8 @@ def test_upgrade_that_fails_at_any_statement_changes_nothing(path, clock, count)
         Database.initialize(path, migrations=(*VERSION_1, broken))
     with Database.initialize(path, migrations=VERSION_1) as database:
         assert (content(database), schema(database)) == (rows, objects)
-    with Database.initialize(path) as database:
-        assert database.schema_version() == 2 and database.problems() == []
+    with Database.initialize(path, migrations=VERSION_2) as database:
+        assert database.schema_version(VERSION_2) == 2 and database.problems() == []
 
 
 def test_crash_at_any_moment_of_the_upgrade(path, clock, crash_at_every_statement):
@@ -136,11 +142,11 @@ def test_crash_at_any_moment_of_the_upgrade(path, clock, crash_at_every_statemen
         prepare.rows, prepare.objects = fill(path, clock)
 
     def check(finished):
-        if not finished:
+        if not finished and version(path) == 1:
             with Database.initialize(path, migrations=VERSION_1) as database:
                 assert (content(database), schema(database)) == (prepare.rows, prepare.objects)
         with Database.initialize(path) as database:
-            assert database.schema_version() == 2 and database.problems() == []
+            assert database.schema_version() == MIGRATIONS[-1].version and database.problems() == []
             assert content(database)["links"] == prepare.rows["links"]
 
     assert crash_at_every_statement("migrate", path, prepare, check) >= len(MIGRATIONS[1].statements)
