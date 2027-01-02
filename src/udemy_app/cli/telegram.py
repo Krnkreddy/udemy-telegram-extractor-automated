@@ -1,7 +1,8 @@
 """
-The commands that talk to Telegram: ``login``, ``logout``, ``channels check`` and ``channels find``.
+The commands that talk to Telegram: ``login``, ``logout``, ``channels check``, ``channels find`` and
+``channels collect``.
 
-None of them collects messages. Telethon is loaded only when one of them needs it.
+Only the last one reads and saves messages, and none of them shows one. Telethon is loaded only when it is needed.
 """
 
 import argparse
@@ -14,10 +15,15 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from udemy_app.domain.status import SourceStatus
-from udemy_app.domain.telegram import Finding, JoinedChat
+from udemy_app.domain.telegram import Channel, Finding, JoinedChat
 from udemy_app.errors import AppError, InvalidValue
 from udemy_app.locking import only_one
 from udemy_app.paths import AppPaths, create_folder
+from udemy_app.services.collection import MAX_FAILURES, ChannelOutcome
+from udemy_app.services.collector import ChannelReport
+from udemy_app.services.source_collection import (
+    SUCCESSFUL, SourceResult, SourcesReport, choose_sources, collect_sources,
+)
 from udemy_app.services.sources import (
     CheckReport, SaveAccess, Source, add_source, check_sources, find_source, forget_checks, list_sources,
     record_finding, remember_wait, telegram_wait,
@@ -53,6 +59,29 @@ REASONS = {
     "new_sign_in": "after the new sign-in it must be checked again",
     "signed_out": "it was not checked since the sign-out",
 }
+CHECK = "For details run: channels check"
+NOT_COLLECTED = {
+    "unchecked": "it was never checked. Run first: channels check",
+    "new_sign_in": "it was not checked since the sign-in. Run first: channels check",
+    "signed_out": "it was not checked since the sign-out. Run first: channels check",
+    "disabled": "it is disabled",
+    "run_ended": "the run ended before",
+    "stopped": "the run was stopped",
+    "limit_reached": "the limit of --max-pages was reached. Run the command again to continue",
+    "messages_waiting": "some messages could not be read yet. A run after 10 minutes tries them again",
+    "messages_given_up": f"some messages could not be read in {MAX_FAILURES} attempts, so links can be missing",
+    "gaps_unknown": "it is not known if messages could not be read",
+    "rate_limited": "Telegram asked to wait",
+    "different_channel": f"Telegram answered with another channel. {CHECK}",
+    "not_found": f"Telegram does not find this channel any more. {CHECK}",
+    "wrong_page": "Telegram's answer did not fit the question, so it was not saved",
+    "no_progress": "Telegram's answer was empty, although there are newer messages",
+    "wrong_start": "Telegram's answers about the first seven days contradict each other",
+    "unverified_start": "the message before the first seven days could not be confirmed",
+    "result_not_saved": "the database could not save the result",
+    "DatabaseBusy": "another program uses the database. Run the command again",
+}
+PAGES_BETWEEN_LINES = 10  # how often a long collection shows that it is still working
 
 
 def add_telegram_commands(commands: Any) -> None:
@@ -73,6 +102,23 @@ def add_telegram_commands(commands: Any) -> None:
     sub = actions.add_parser("find", help=text, description=text)
     sub.add_argument("--source", metavar="NAME", help="choose the channel of this source; a new name adds a source")
     sub.set_defaults(command=_find)
+    text = "read the new messages of the configured sources and save their links"
+    sub = actions.add_parser("collect", help=text, description=text)
+    sub.add_argument(
+        "--source", metavar="NAME", action="append", default=[],
+        help="read only this source; can be repeated. Without it all sources are read",
+    )
+    sub.add_argument(
+        "--max-pages", metavar="N", type=_positive,
+        help="stop each source after N pages of up to 100 messages; the next run continues there",
+    )
+    sub.set_defaults(command=_collect)
+
+
+def _positive(text: str) -> int:
+    if not (text.isascii() and text.isdigit() and 0 < int(text) <= 1_000_000):
+        raise argparse.ArgumentTypeError("it must be a whole number from 1 to 1000000")
+    return int(text)
 
 
 def describe(source: Source) -> str:
@@ -204,6 +250,94 @@ def _find(paths: AppPaths, options: argparse.Namespace) -> int:
         return _link(database, finder, save_access, options.source, _chosen(chats))
 
 
+def _collect(paths: AppPaths, options: argparse.Namespace) -> int:
+    telethon_client = _telethon_module("client")
+    with _session(paths) as (database, _store_, saved, client):
+        sources = choose_sources(database, options.source)
+        with telethon_client.TelethonGateway(client, access=saved.access) as gateway:
+            report = collect_sources(
+                database, gateway, sources, page_limit=options.max_pages, progress=_progress(sources),
+            )
+    _print_collected(report)
+    return 0 if report.successful else 1
+
+
+def _progress(sources: list[Source]) -> Callable[[Channel, int], None]:
+    names = {source.channel.telegram_id: shown(source.name) for source in sources if source.channel}
+    calls: dict[int, int] = {}
+
+    def tell(channel: Channel, messages: int) -> None:
+        number = channel.telegram_id
+        calls[number] = calls.get(number, -1) + 1
+        if calls[number] == 0:
+            print(f"Reading {names[number]} ...", flush=True)
+        elif calls[number] % PAGES_BETWEEN_LINES == 0:
+            print(f"Reading {names[number]} ... new messages so far: {messages}", flush=True)
+
+    return tell
+
+
+def _print_collected(report: SourcesReport) -> None:
+    print("Results:")
+    for result in report.results:
+        print(_collected(result))
+    good = sum(result.outcome in SUCCESSFUL for result in report.results)
+    total = len(report.results)
+    known = [result.gaps.total for result in report.results if result.gaps]
+    gaps = f"{'' if len(known) == total else 'at least '}{sum(known)}"
+    print(f"Complete: {good} of {total}. Not complete: {total - good}. Unresolved messages: {gaps}.")
+    if report.successful:
+        return
+    print("The collection is NOT complete. Everything that was counted above is saved.", file=sys.stderr)
+    if report.wait_until:
+        print(_ended(report.reason, report.wait_until), file=sys.stderr)
+    elif report.reason not in {None, "incomplete", "all_channels_failed", *(r.reason for r in report.results)}:
+        print(f"Problem of the whole run: {_why(report.reason)}.", file=sys.stderr)
+
+
+def _why(reason: str) -> str:
+    text = NOT_COLLECTED.get(reason) or EXPLAINED.get(reason) or REASONS.get(reason)
+    if text is None:
+        text = f"{'the database reported a problem' if reason.startswith('Database') else 'unexpected error'}: {reason}"
+    return text.rstrip(".")
+
+
+def _collected(result: SourceResult) -> str:
+    """The outcome of one source, its progress if Telegram was asked, and its messages that could not be read."""
+    line = f"{shown(result.source.name)}: {result.outcome.replace('_', ' ')}"
+    if result.reason:
+        line += f" ({_why(result.reason)})"
+    if result.report:
+        line += _numbers(result.report)
+    gaps = result.gaps
+    if gaps is None:
+        return f"{line}\n    unresolved messages: unknown"
+    if result.report or gaps.total:
+        line += f"\n    unresolved messages: {gaps.total}"
+    if gaps.total:
+        more = ", ..." if gaps.total > len(gaps.numbers) else ""
+        line += (
+            f" (will be tried again: {gaps.waiting}, given up after {MAX_FAILURES} attempts: {gaps.given_up}),"
+            f" their numbers: {', '.join(map(str, gaps.numbers))}{more}"
+        )
+    return line
+
+
+def _numbers(report: ChannelReport) -> str:
+    counts = report.counts
+    to_the_end = report.outcome is ChannelOutcome.CAUGHT_UP
+    position = "unchanged" if report.after == report.before else "moved"
+    if report.before is None and report.after is not None:
+        position = "set for the first time"
+    return (
+        f"\n    new messages: {counts.read}, new links: {counts.new_links},"
+        f" known links: {counts.new_discoveries - counts.new_links}, other links: {counts.ignored},"
+        f" updated messages: {counts.updated}, repeated messages: {counts.repeated}"
+        f"\n    read to the newest message:"
+        f" {'yes' if to_the_end else 'NO'}, saved position: {position}"
+    )
+
+
 def _link(
     database: Database, finder: "ChannelFinder", save_access: SaveAccess, name: str, chat: JoinedChat
 ) -> int:
@@ -267,9 +401,9 @@ def _ended(reason: str, wait_until: datetime | None) -> str:
 
 
 @contextmanager
-def _signed_in(paths: AppPaths) -> Iterator[tuple[Database, "ChannelFinder", SaveAccess]]:
-    """The database, Telegram and a function that saves an access value, while this process holds the lock."""
-    sign_in, channel_finder = _telethon_module("sign_in"), _telethon_module("channel_finder")
+def _session(paths: AppPaths) -> Iterator[tuple[Database, SessionStore, SavedSession, Any]]:
+    """The database, the saved sign-in and a client for it, while this process holds the lock."""
+    sign_in = _telethon_module("sign_in")
     store = _store(paths)
     with Database.open(paths.database) as database, _only_one(paths):
         saved = store.load()
@@ -278,7 +412,16 @@ def _signed_in(paths: AppPaths) -> Iterator[tuple[Database, "ChannelFinder", Sav
         if saved.unfinished:
             raise InvalidValue(INTERRUPTED)
         credentials = load_credentials()
-        client = _connect()(sign_in.open_session(saved), credentials.api_id, credentials.api_hash)
+        yield database, store, saved, _connect()(
+            sign_in.open_session(saved), credentials.api_id, credentials.api_hash
+        )
+
+
+@contextmanager
+def _signed_in(paths: AppPaths) -> Iterator[tuple[Database, "ChannelFinder", SaveAccess]]:
+    """The database, Telegram and a function that saves an access value, while this process holds the lock."""
+    channel_finder = _telethon_module("channel_finder")
+    with _session(paths) as (database, store, saved, client):
         access = dict(saved.access)
 
         def save_access(number: int, value: int) -> None:

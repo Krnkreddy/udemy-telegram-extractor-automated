@@ -4,8 +4,8 @@ Phase 1 and parts of Phase 2 of the daily-use application. It stores Telegram me
 processing queue and verified Udemy links in one local SQLite database.
 
 It does **not** open a browser, show a window or run on a schedule. Those are later phases. You can sign in
-to Telegram and check your channels, but no command collects messages yet.
-**None of this has been tested with the real Telegram.**
+to Telegram, check your channels and collect the links of their new messages.
+**None of this has been tested with the real Telegram. All tests use a simulated one.**
 The existing scripts (`main.py`, `enroll_now_extractor.py`) do not use the application.
 
 It needs Python 3.11 or newer. The commands for the database need no other packages. `login`, `logout` and
@@ -40,9 +40,13 @@ py -3.12 -m udemy_app verify-backup "C:\full\path\to\backup.sqlite3"
 | `channels check` | Checks at Telegram if each source can be read |
 | `channels find` | Shows the channels and groups that you have joined. Saves nothing |
 | `channels find --source NAME` | The same, and then you choose the channel of one source |
+| `channels collect` | Reads the new messages of all sources and saves their links |
+| `channels collect --source NAME` | The same for one source. Can be repeated |
+| `channels collect --max-pages N` | Stops each source after N pages. The next run continues there |
 
 The exit code is 0 for success, 1 for an error and 2 for wrong usage. `channels check` gives 0 only if **every**
-source was checked and is accessible. Only `init` creates a database.
+source was checked and is accessible. `channels collect` gives 0 only if **every** chosen source was read
+completely. Only `init` creates a database.
 
 ## Sign in to Telegram
 
@@ -122,6 +126,72 @@ lower case. In PowerShell, write names with `@` in quotes: `"@coursefolder"`.
 
 Old basic groups are not supported. In Telegram, such a group can be changed into a supergroup by its owner.
 
+## Collect messages
+
+```powershell
+py -3.12 -m udemy_app channels collect
+py -3.12 -m udemy_app channels collect --source coursefolder --source udemyzap
+py -3.12 -m udemy_app channels collect --max-pages 5
+```
+
+The command reads the sources one after the other, and for each one only what is new since the last run. The first
+run goes back exactly seven days. It saves CourseFolder links, direct Udemy course links and links with a label such
+as "Enroll now" as jobs. It opens and redeems none of them. Other links are only counted.
+
+**Which sources.** All configured sources, or those that `--source` names. Only sources that the last
+`channels check` could read are asked for messages. So after a sign-in run `channels check` first. The command
+never searches for a lost channel, joins one or asks for a membership.
+
+**Result of each source**
+
+| Result | Meaning |
+| --- | --- |
+| `completed` | Everything up to the newest message was read and saved |
+| `no new messages` | The same, but there was nothing new |
+| `completed with known gaps` | Read up to the newest message, but single messages could not be read, now or earlier |
+| `partially completed` | A part is saved. The next run continues there |
+| `failed` | No message was saved in this run |
+| `membership required`, `inaccessible`, `resolution error` | The source cannot be read, as of the last check or as Telegram says now |
+| `skipped` | The channel is disabled in the database |
+| `not attempted` | The source was not checked yet, or the run ended before it |
+
+Only the first two count as success. If one chosen source has any other result, the command ends with the exit
+code 1, says `NOT complete`, and the run is saved as `failed`, or as `stopped` after Ctrl+C or a wait that Telegram
+asks for. The other sources are still read, unless the problem concerns all of them: the account, the
+database, the clock or a long wait.
+
+**Numbers.** `new messages` were read for the first time. `known links` were found before in another message or
+place. `repeated messages` are earlier ones that were looked at again and had not changed. `updated messages` were
+edited since, or could not be read before.
+
+**Unresolved messages.** A message that cannot be read does not stop the others, and everything else is saved. The
+message itself stays an open gap. The program asks for it up to 5 times, with at least 10 minutes in between, and
+then gives up. The gap stays in the database and in the result of every later run with its number, and the exit
+code stays 1, because links can be missing. There is no command that hides it.
+
+A gap is closed only if the message is read after all, or if Telegram says that it was deleted. After the 5 attempts
+that can only happen while the message is among the newest 100, because every run reads these again. An older one
+stays open.
+
+**Reading position.** For each channel the database keeps the number up to which everything is saved. A page of up to
+100 messages and the new position are saved in one transaction. So after a crash, Ctrl+C, a lost connection or a
+database error the next run continues after the last saved page. Nothing is left out, and nothing is saved twice:
+a message is identified by its channel and its number, a link by its kind and its normalized address.
+
+- An edited message is read again if it is among the newest 100 messages. Its new links are added, and links that the
+  edit removed stay. Messages that Telegram deleted later stay too.
+- The end of a run is fixed when it reads the newest messages of a source. Messages that arrive later belong to the
+  next run. Each answer must move the position forward, otherwise the source ends with an error. So no run is endless.
+- A lost connection or an incomplete answer is repeated up to 4 times with pauses of 2 to 16 seconds. There is
+  a pause of one second between two pages. Waits that Telegram asks for are respected: up to 60 seconds within the
+  run, longer ones end it, and no request is sent before they are over.
+
+**What it does not show.** The output holds names of sources, counts, reasons and the numbers of unresolved
+messages. It never holds texts of messages, addresses, titles or numbers of channels, or anything of the sign-in.
+
+**Limits.** It was never tested with the real Telegram: the real limits for requests, the real behaviour with
+deleted messages and the time for a large channel are unknown. Nothing starts it automatically.
+
 ## Data folder
 
 The first of these that is set is used:
@@ -145,7 +215,7 @@ sign-in. The empty file `collector.lock` makes sure that only one command uses T
 | --- | --- |
 | `domain` | Rules without a database: statuses and addresses |
 | `storage` | Connection, transactions, schema, migrations, backup |
-| `services` | Discovery, queue and results, runs, settings, sources, channels, collection |
+| `services` | Discovery, queue and results, runs, settings, sources, channels, collection. `source_collection.py` leads from the sources to `collector.py`, which reads the channels and saves each page with `collection.py` |
 | `telegram` | `gateway.py`: what the collector needs from Telegram. `client.py`: the same with Telethon. `credentials.py`, `session_store.py`, `sign_in.py`, `channel_finder.py`: see the sections above |
 | `cli` | The commands |
 
@@ -262,5 +332,5 @@ py -3.12 -m pytest tests/app
 
 Run this from the root of the repository. The tests use only temporary folders and need `pytest`. The tests of
 Telegram also need the packages in `requirements-app.txt` and are skipped without them. All their phone numbers,
-codes, passwords and sessions are invented, and none of them uses the network. Those of the real encryption run
-only on Windows.
+codes, passwords and sessions are invented, and none of them uses the network: a guard in `conftest.py` stops every
+connection to another computer and lets the test fail. Those of the real encryption run only on Windows.

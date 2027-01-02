@@ -7,9 +7,9 @@ therefore end at any moment, and the next run continues at the last saved page.
 
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import TypeVar
 
@@ -19,13 +19,13 @@ from udemy_app.errors import AppError, DatabaseBusy
 from udemy_app.locking import only_one
 from udemy_app.services.channels import SavedChannel, add_channel, list_channels
 from udemy_app.services.collection import (
-    ChannelOutcome, Request, SavedPage, finish_channel, first_attempt, messages_to_retry, save_page, save_wait,
-    start_reading, waiting_until,
+    ChannelOutcome, Gaps, Request, SavedPage, find_gaps, finish_channel, first_attempt, messages_to_retry, save_page,
+    save_wait, start_reading, waiting_until,
 )
 from udemy_app.services.runs import RunKind, RunOutcome, fail_open_runs, finish_run, start_run
 from udemy_app.storage.database import Database
 from udemy_app.telegram.gateway import (
-    AccessDenied, ChannelUnavailable, ConnectionLost, Gateway, GatewayError, IncompleteAnswer, RateLimited,
+    AccessDenied, Cause, ChannelUnavailable, ConnectionLost, Gateway, GatewayError, IncompleteAnswer, RateLimited,
 )
 
 FIRST_HISTORY = timedelta(days=7)  # how far back the first collection of a channel goes
@@ -37,6 +37,23 @@ LONGEST_WAIT = 60  # a longer wait that Telegram asks for ends the run
 ALL_WAITS = 120  # the same for all waits of a run together
 
 Answer = TypeVar("Answer")
+Progress = Callable[[Channel, int], None]
+
+
+@dataclass
+class Counts:
+    """What one run saved for a channel, counted only after the database confirmed it."""
+
+    read: int = 0
+    updated: int = 0
+    repeated: int = 0
+    ignored: int = 0
+    new_links: int = 0
+    new_discoveries: int = 0
+
+    def add(self, page: SavedPage) -> None:
+        for name in vars(self):
+            setattr(self, name, getattr(self, name) + getattr(page, name))
 
 
 @dataclass(frozen=True)
@@ -44,6 +61,11 @@ class ChannelReport:
     channel: Channel
     outcome: ChannelOutcome
     reason: str | None = None
+    cause: Cause | None = None  # what Telegram said about a channel that is not available
+    counts: Counts = field(default_factory=Counts)
+    before: int | None = None  # the reading position at the start of the run and now, as it is saved
+    after: int | None = None
+    gaps: Gaps | None = None  # messages that could not be read, also in earlier runs; None if that is not known
 
 
 @dataclass(frozen=True)
@@ -64,9 +86,10 @@ class CollectionReport:
 class _ChannelEnds(Exception):
     """Continue with the next channel."""
 
-    def __init__(self, outcome: ChannelOutcome, reason: str | None = None) -> None:
+    def __init__(self, outcome: ChannelOutcome, reason: str | None = None, cause: Cause | None = None) -> None:
         self.outcome = outcome
         self.reason = reason
+        self.cause = cause
 
 
 class _RunEnds(_ChannelEnds):
@@ -110,12 +133,39 @@ def collect(
     request; Ctrl+C does the same. Raises ``AlreadyCollecting`` if another process is collecting.
     """
     with only_one(database.path.with_name("collector.lock")):
-        fail_open_runs(database, RunKind.COLLECT, clock=clock)
-        waits = (waiting_until(database, r, clock=clock) for r in (Request.HISTORY, Request.MESSAGES, Request.RESOLVE))
-        wait = max((until for until in waits if until), default=None)
-        if wait:
-            return CollectionReport(RunOutcome.STOPPED, reason=RateLimited.reason, wait_until=wait)
-        return _Run(database, gateway, page_limit, stop or threading.Event(), clock, sleep).run()
+        return collect_locked(database, gateway, page_limit=page_limit, stop=stop, clock=clock, sleep=sleep)
+
+
+def collect_locked(
+    database: Database,
+    gateway: Gateway,
+    *,
+    only: Collection[int] | None = None,
+    missing: bool = False,
+    page_limit: int | None = None,
+    stop: threading.Event | None = None,
+    clock: Clock = utc_now,
+    sleep: Callable[[float], None] = time.sleep,
+    progress: Progress | None = None,
+) -> CollectionReport:
+    """
+    The same as ``collect`` for a caller that holds the lock already.
+
+    With ``only``, just the channels with these numbers are read, and the run is ``COMPLETED`` only if each of
+    them was read to its end and none has a message that could not be read, in this run or earlier. ``missing``
+    says that something else that belongs to the run cannot be read. Otherwise it is ``FAILED``, also in the database.
+
+    ``progress`` gets the channel and the number of its new messages so far: at its start, and after each page
+    that was saved. Its errors are ignored.
+    """
+    fail_open_runs(database, RunKind.COLLECT, clock=clock)
+    waits = (waiting_until(database, r, clock=clock) for r in (Request.HISTORY, Request.MESSAGES, Request.RESOLVE))
+    wait = max((until for until in waits if until), default=None)
+    if wait:
+        return CollectionReport(RunOutcome.STOPPED, reason=RateLimited.reason, wait_until=wait)
+    return _Run(
+        database, gateway, only, missing, page_limit, stop or threading.Event(), clock, sleep, progress,
+    ).run()
 
 
 def _fits(page: Page, after: int) -> bool:
@@ -139,15 +189,20 @@ def _contradicts(page: Page, last: int, start: datetime) -> bool:
 
 class _Run:
     def __init__(
-        self, database: Database, gateway: Gateway, page_limit: int | None, stop: threading.Event, clock: Clock,
-        sleep: Callable[[float], None],
+        self, database: Database, gateway: Gateway, only: Collection[int] | None, missing: bool,
+        page_limit: int | None, stop: threading.Event, clock: Clock, sleep: Callable[[float], None],
+        progress: Progress | None,
     ) -> None:
         self.database = database
         self.gateway = gateway
+        self.only = None if only is None else set(only)
+        self.missing = missing
         self.page_limit = page_limit
         self.stop = stop
         self.clock = clock
         self.sleep = sleep
+        self.progress = progress
+        self.counts: dict[int, Counts] = {}
         self.run_id = start_run(database, RunKind.COLLECT, clock=clock)
         self.asked = False
         self.waited = 0
@@ -159,14 +214,18 @@ class _Run:
         end = _ChannelEnds(ChannelOutcome.CAUGHT_UP)
         try:
             for saved in list_channels(self.database, only_enabled=True):
+                if self.only is not None and saved.channel.telegram_id not in self.only:
+                    continue
                 finished = self.clock()  # saved only for a channel that is caught up, and checked before
+                counts = self.counts[saved.channel.telegram_id] = Counts()
                 try:
+                    self._tell(saved.channel)
                     channel = self._find(saved)
                     end = _ChannelEnds(self._collect(channel, saved.last_message_id))
                     finished = self._checked_time()
                     self.read.append(channel)
                 except _RequestFails as result:
-                    end = _ChannelEnds(result.outcome, result.reason)
+                    end = _ChannelEnds(result.outcome, result.reason, result.cause)
                 except _ChannelEnds as result:
                     end = result
                 except KeyboardInterrupt:
@@ -175,11 +234,17 @@ class _Run:
                     end = _RunEnds(ChannelOutcome.FAILED, type(error).__name__)
                 except Exception as error:  # the text could contain private data, so only the type is kept
                     end = _ChannelEnds(ChannelOutcome.FAILED, type(error).__name__)
-                reports.append(ChannelReport(saved.channel, end.outcome, end.reason))
+                report = ChannelReport(
+                    saved.channel, end.outcome, end.reason, end.cause, counts, saved.last_message_id,
+                )
+                # Nothing counts as finished before that is saved.
+                unsaved = replace(report, outcome=ChannelOutcome.FAILED, reason="result_not_saved")
+                reports.append(unsaved if end.outcome is ChannelOutcome.CAUGHT_UP else report)
                 finish_channel(
                     self.database, saved.channel.telegram_id, end.outcome, run_id=self.run_id, reason=end.reason,
                     clock=lambda: finished,
                 )
+                reports[-1] = report
                 if isinstance(end, _RunEnds):
                     break
             else:
@@ -188,6 +253,10 @@ class _Run:
             end = result
         except KeyboardInterrupt:
             end = _RunEnds(ChannelOutcome.STOPPED)
+        except AppError as error:
+            end = _RunEnds(ChannelOutcome.FAILED, type(error).__name__)
+        try:
+            reports = self._with_positions(reports)
         except AppError as error:
             end = _RunEnds(ChannelOutcome.FAILED, type(error).__name__)
 
@@ -199,9 +268,33 @@ class _Run:
             outcome = RunOutcome.FAILED
             reasons = {report.reason for report in reports}
             reason = reasons.pop() if len(reasons) == 1 else "all_channels_failed"
-        with suppress(AppError):  # if the database fails here, the next run closes this one
+        elif self.only is not None and (self.missing or self._incomplete(reports)):
+            outcome, reason = RunOutcome.FAILED, "incomplete"
+        try:
             finish_run(self.database, self.run_id, outcome, clock=self.clock)
+        except AppError as error:  # the next run closes this one as failed
+            if outcome is RunOutcome.COMPLETED:
+                outcome, reason = RunOutcome.FAILED, type(error).__name__
         return CollectionReport(outcome, tuple(reports), reason, self.wait_until)
+
+    def _incomplete(self, reports: list[ChannelReport]) -> bool:
+        return {report.channel.telegram_id for report in reports} != self.only or any(
+            report.outcome is not ChannelOutcome.CAUGHT_UP or report.gaps != Gaps() for report in reports
+        )
+
+    def _with_positions(self, reports: list[ChannelReport]) -> list[ChannelReport]:
+        """Read from the database what is really saved now, after the retries too."""
+        positions = {saved.channel.telegram_id: saved.last_message_id for saved in list_channels(self.database)}
+        complete = []
+        for report in reports:
+            number = report.channel.telegram_id
+            complete.append(replace(report, after=positions[number], gaps=find_gaps(self.database, number)))
+        return complete
+
+    def _tell(self, channel: Channel) -> None:
+        if self.progress:
+            with suppress(Exception):  # for example a closed pipe; it must not end the collection
+                self.progress(channel, self.counts[channel.telegram_id].read)
 
     def _find(self, saved: SavedChannel) -> Channel:
         channel = self._ask(Request.RESOLVE, lambda: self.gateway.find_channel(saved.channel))
@@ -293,9 +386,12 @@ class _Run:
     def _save(self, channel: Channel, page: Page) -> SavedPage:
         for last_attempt in (False, True):
             try:
-                return save_page(
+                saved = save_page(
                     self.database, channel.telegram_id, page, run_id=self.run_id, clock=self._checked_time,
                 )
+                self.counts[channel.telegram_id].add(saved)
+                self._tell(channel)
+                return saved
             except DatabaseBusy:
                 if last_attempt:
                     raise
@@ -335,7 +431,7 @@ class _Run:
             except RateLimited as error:
                 self._wait(request, max(1, error.seconds))
             except ChannelUnavailable as error:
-                raise _ChannelEnds(ChannelOutcome.FAILED, error.reason) from None
+                raise _ChannelEnds(ChannelOutcome.FAILED, error.reason, error.cause) from None
             except AccessDenied as error:
                 raise _RunEnds(ChannelOutcome.FAILED, error.reason) from None
             except GatewayError as error:
