@@ -12,12 +12,15 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKER = Path(__file__).with_name("app_worker.py")
-sys.path.insert(0, str(ROOT / "src"))
+sys.path[:0] = [str(ROOT / "src"), str(ROOT / "tests" / "guard")]
 sys.dont_write_bytecode = True
 
+from network_guard import FOLDER, GUARD  # noqa: E402
 from udemy_app.services.discovery import FoundLink, Method, Source, SourceMessage, record_message  # noqa: E402
 from udemy_app.services.queue import JobQueue  # noqa: E402
 from udemy_app.storage.database import Database  # noqa: E402
+
+GUARD.install()  # again, for the case that pytest was started in this folder and did not load ../conftest.py
 
 
 class FakeClock:
@@ -42,16 +45,25 @@ def isolated_folders(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def no_network(monkeypatch):
-    """Even a mistake in a test cannot reach Telegram. asyncio's own local sockets do not need these functions."""
-    def refuse(*_arguments, **_options):
-        raise AssertionError("a test tried to use the network")
+def no_network():
+    """
+    One more layer, see ``network_guard.py``: the functions that connect are replaced too.
 
-    for name in ("getaddrinfo", "create_connection"):
-        monkeypatch.setattr(socket, name, refuse)
-        monkeypatch.setattr(asyncio.BaseEventLoop, name, refuse)
-    if "telethon.network.connection.connection" in sys.modules:
-        monkeypatch.setattr("telethon.network.connection.connection.Connection.connect", refuse)
+    It does not use the ``monkeypatch`` of the test, because a test that calls ``undo`` would remove it.
+    """
+    def refuse(*_arguments, **_options):
+        GUARD.refuse("no_network")
+
+    with pytest.MonkeyPatch.context() as patch:
+        if sys.platform == "win32":  # Python does not report these two
+            for name in ("connect", "sendto"):
+                patch.setattr(f"asyncio.windows_events.IocpProactor.{name}", refuse)
+        for name in ("getaddrinfo", "create_connection"):
+            patch.setattr(socket, name, refuse)
+            patch.setattr(asyncio.BaseEventLoop, name, refuse)
+        if "telethon.network.connection.connection" in sys.modules:
+            patch.setattr("telethon.network.connection.connection.Connection.connect", refuse)
+        yield
 
 
 @pytest.fixture
@@ -92,7 +104,8 @@ def start_python():
     started = []
 
     def start(*arguments, **options):
-        environment = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
+        folders = os.pathsep.join((FOLDER, str(ROOT / "src")))  # the first one keeps the process off the network
+        environment = {**os.environ, "PYTHONPATH": folders, "PYTHONDONTWRITEBYTECODE": "1"}
         environment.update(options.pop("env", {}))
         process = subprocess.Popen(
             [sys.executable, *map(str, arguments)],

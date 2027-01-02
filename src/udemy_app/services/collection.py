@@ -19,7 +19,8 @@ from udemy_app.errors import NotFound
 from udemy_app.services.discovery import SourceMessage, add_message
 from udemy_app.storage.database import Database
 
-MAX_FAILURES = 5  # how often an unreadable message is tried
+MAX_FAILURES = 5  # how often an unreadable message is tried; after that it stays a known gap
+SHOWN_GAPS = 10  # how many numbers of them a report holds
 RETRY_AFTER = timedelta(minutes=10)
 
 
@@ -45,6 +46,23 @@ class SavedPage:
     last_message_id: int  # the reading position after the page
     new_links: int
     new_discoveries: int
+    read: int = 0  # messages after the earlier reading position that could be read, also those without a link
+    updated: int = 0  # earlier messages that were edited since, or could not be read before
+    repeated: int = 0  # earlier messages without a change
+    ignored: int = 0  # links of the new messages that are not saved
+
+
+@dataclass(frozen=True)
+class Gaps:
+    """Messages that could not be read. They stay open until they are read."""
+
+    waiting: int = 0  # will be tried again
+    given_up: int = 0  # failed ``MAX_FAILURES`` times
+    numbers: tuple[int, ...] = ()  # the oldest ones
+
+    @property
+    def total(self) -> int:
+        return self.waiting + self.given_up
 
 
 def first_attempt(database: Database, channel_id: int, *, clock: Clock = utc_now) -> datetime:
@@ -105,12 +123,13 @@ def save_page(
                 raise ValueError("the page does not follow the reading position")
             last = max([position, *page.ids])
 
-        counted = ignored = new_links = new_discoveries = 0
+        counted = readable = updated = repeated = ignored = new_links = new_discoveries = 0
         for number, (message, extracted, failure) in sorted(read.items()):
             if number < progress["first_message_id"]:
                 continue  # older than the start that was chosen for this channel
             if position < number <= last:
                 counted += 1
+                readable += extracted is not None
                 ignored += extracted.ignored if extracted else 0
             if extracted is None:
                 _save_failure(connection, channel, number, failure, run_id, moment)
@@ -119,8 +138,13 @@ def save_page(
                 "SELECT edited_at FROM messages WHERE channel_id = ? AND telegram_message_id = ?", (channel, number)
             ).fetchone()
             if known and (message.edited_at and to_text(message.edited_at) or "") <= (known[0] or ""):
+                repeated += number <= position
                 continue  # not edited since it was saved, or an older copy
-            if known or extracted.links or extracted.issues:
+            changed = bool(known or extracted.links or extracted.issues)
+            if number <= position:
+                updated += changed
+                repeated += not changed
+            if changed:
                 recorded = add_message(
                     connection,
                     SourceMessage(channel_id, number, posted_at=message.posted_at, edited_at=message.edited_at),
@@ -144,7 +168,7 @@ def save_page(
             " new_discoveries = new_discoveries + excluded.new_discoveries",
             (run_id, channel, position, last, counted, ignored, new_links, new_discoveries),
         )
-    return SavedPage(last, new_links, new_discoveries)
+    return SavedPage(last, new_links, new_discoveries, readable, updated, repeated, ignored)
 
 
 def finish_channel(
@@ -178,6 +202,21 @@ def messages_to_retry(database: Database, channel_id: int, *, clock: Clock = utc
         (channel_id, to_text(clock())),
     )
     return [row[0] for row in rows]
+
+
+def find_gaps(database: Database, channel_id: int) -> Gaps:
+    """
+    The messages of a channel that were never read, although its reading position is behind them.
+
+    A gap is closed only together with the message, or if Telegram says that the message is deleted.
+    """
+    rows = database.query(
+        "SELECT i.telegram_message_id, i.next_attempt_at FROM message_issues i JOIN channels c ON c.id = i.channel_id"
+        " WHERE c.telegram_id = ? AND i.kind = 'unreadable_message' AND i.resolved_at IS NULL ORDER BY 1",
+        (channel_id,),
+    )
+    waiting = sum(row[1] is not None for row in rows)
+    return Gaps(waiting, len(rows) - waiting, tuple(row[0] for row in rows[:SHOWN_GAPS]))
 
 
 def save_wait(database: Database, request: Request, until: datetime, *, clock: Clock = utc_now) -> None:

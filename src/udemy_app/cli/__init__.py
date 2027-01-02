@@ -1,8 +1,4 @@
-"""
-The command line. Only ``login``, ``logout`` and ``channels`` use the network; see ``telegram.py``.
-
-No command collects messages yet.
-"""
+"""The command line. Only ``login``, ``logout`` and ``channels`` use the network; see ``telegram.py``."""
 
 import argparse
 import sys
